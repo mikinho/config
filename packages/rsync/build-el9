@@ -263,7 +263,7 @@ validate_built_packages() {
     rsync_version="$(LC_ALL=C "$extraction_root/usr/bin/rsync" --version)" \
         || fail 'built rsync version invocation failed'
     printf '%s\n' "$rsync_version" | sed -n '1p' \
-        | grep -Eq 'rsync[[:space:]]+version 3[.]5[.]0([[:space:]]|$)' \
+        | grep -E 'rsync[[:space:]]+version 3[.]5[.]0([[:space:]]|$)' >/dev/null \
         || fail 'built rsync does not report version 3.5.0'
     rsync_help="$(LC_ALL=C "$extraction_root/usr/bin/rsync" --help)" \
         || fail 'built rsync help invocation failed'
