@@ -113,7 +113,7 @@ EOF
 }
 
 reset_fixture() {
-    rm -rf -- "$TEST_ROOT/proc"
+    rm -rf -- "${TEST_ROOT:?}/proc"
     mkdir -p "$TEST_ROOT/proc/101/task/101"
     write_process 101 master
     write_process 201 worker
