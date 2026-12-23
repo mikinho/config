@@ -58,7 +58,7 @@ deploy/lib/platform.sh
 redis/README.md
 redis/install
 redis/lib/common.sh
-redis/packages-8.2.9.manifest
+redis/packages-8.2.13.manifest
 redis/reload-tls
 redis/setup
 redis/templates/redis-local-cache.conf.in
@@ -168,7 +168,7 @@ find "$STAGING_DIRECTORY" -type d -exec chmod 0755 {} +
 cat > "$STAGING_DIRECTORY/BUNDLE-METADATA" <<EOF
 schemaVersion=1
 sourceRevision=$source_revision
-redisVersion=8.2.9
+redisVersion=8.2.13
 EOF
 chmod 0644 "$STAGING_DIRECTORY/BUNDLE-METADATA"
 (

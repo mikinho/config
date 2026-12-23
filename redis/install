@@ -19,15 +19,15 @@ LOCAL_DURABLE_TEMPLATE_SOURCE=$SCRIPT_DIRECTORY/templates/redis-local-durable.co
 NETWORK_CACHE_TEMPLATE_SOURCE=$SCRIPT_DIRECTORY/templates/redis-network-cache.conf.in
 NETWORK_DURABLE_TEMPLATE_SOURCE=$SCRIPT_DIRECTORY/templates/redis-network-durable.conf.in
 SYSTEMD_TEMPLATE_SOURCE=$SCRIPT_DIRECTORY/templates/redis.service.conf.in
-PACKAGE_MANIFEST_SOURCE=$SCRIPT_DIRECTORY/packages-8.2.9.manifest
+PACKAGE_MANIFEST_SOURCE=$SCRIPT_DIRECTORY/packages-8.2.13.manifest
 BUNDLE_METADATA=$REPOSITORY_ROOT/BUNDLE-METADATA
 BUNDLE_CHECKSUMS=$REPOSITORY_ROOT/SHA256SUMS
 
 REDIS_SERIES=8.2
-REDIS_VERSION=8.2.9
-REDIS_KEY_URL=https://packages.redis.io/gpg
-REDIS_KEY_FINGERPRINT=54318FA4052D1E61A6B6F7BB5F4349D6BF53AA0C
-REDIS_KEY_ID=5F4349D6BF53AA0C
+REDIS_VERSION=8.2.13
+REDIS_KEY_URL=https://packages.redis.io/keys/rpm
+REDIS_KEY_FINGERPRINT=5DAA5A7FCE7450B903D32E3729433865E9392AB4
+REDIS_KEY_ID=29433865E9392AB4
 REDIS_REPOSITORY_BASE_URL=https://packages.redis.io/rpm/rockylinux9
 REPOSITORY_DIRECTORY=/etc/yum.repos.d
 REPOSITORY_TARGET=$REPOSITORY_DIRECTORY/redis-official-8.2.repo
@@ -35,7 +35,7 @@ KEY_TARGET=/etc/pki/rpm-gpg/REDIS-OFFICIAL
 VERIFIER_TARGET=/usr/local/bin/verify-redis
 TLS_RELOADER_TARGET=/usr/local/sbin/reload-redis-tls
 VERIFIER_LIBRARY_DIRECTORY=/usr/local/libexec/config-redis
-PACKAGE_MANIFEST_TARGET=$VERIFIER_LIBRARY_DIRECTORY/packages-8.2.9.manifest
+PACKAGE_MANIFEST_TARGET=$VERIFIER_LIBRARY_DIRECTORY/packages-8.2.13.manifest
 
 MODE=install
 OS_RELEASE_FILE=/etc/os-release
@@ -139,7 +139,7 @@ validate_execution_bundle() {
     for bundle_required_path in \
         BUNDLE-METADATA deploy/lib/platform.sh redis/install redis/setup \
         redis/verify redis/reload-tls redis/lib/common.sh \
-        redis/packages-8.2.9.manifest \
+        redis/packages-8.2.13.manifest \
         redis/templates/redis-local-cache.conf.in \
         redis/templates/redis-local-durable.conf.in \
         redis/templates/redis-network-cache.conf.in \

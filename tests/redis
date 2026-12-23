@@ -128,12 +128,13 @@ write_os_release "$TEST_ROOT/rocky-10" rocky 'Rocky Linux 10.1' 10.1
 "$INSTALLER" --plan --os-release "$TEST_ROOT/rocky-9" \
     --architecture x86_64 > "$TEST_ROOT/rocky-9.plan"
 assert_contains "$TEST_ROOT/rocky-9.plan" 'Redis package series: 8.2 extended release'
-assert_contains "$TEST_ROOT/rocky-9.plan" 'Reviewed Redis package release: 8.2.9'
+assert_contains "$TEST_ROOT/rocky-9.plan" 'Reviewed Redis package release: 8.2.13'
+assert_contains "$TEST_ROOT/rocky-9.plan" 'https://packages.redis.io/keys/rpm'
 assert_contains "$TEST_ROOT/rocky-9.plan" \
-    '54318FA4052D1E61A6B6F7BB5F4349D6BF53AA0C'
+    '5DAA5A7FCE7450B903D32E3729433865E9392AB4'
 assert_contains "$TEST_ROOT/rocky-9.plan" \
     'https://packages.redis.io/rpm/rockylinux9/'
-assert_contains "$TEST_ROOT/rocky-9.plan" 'redis-8.2.9-1.x86_64'
+assert_contains "$TEST_ROOT/rocky-9.plan" 'redis-8.2.13-1.x86_64'
 assert_contains "$TEST_ROOT/rocky-9.plan" \
     'redis.service would remain stopped and disabled'
 
@@ -162,7 +163,7 @@ git -C "$TEST_ROOT/bundle-source" \
 "$TEST_ROOT/bundle-source/redis/build-bundle" \
     --output "$TEST_ROOT/built-bundle" > "$TEST_ROOT/build-bundle.stdout"
 assert_contains "$TEST_ROOT/built-bundle/BUNDLE-METADATA" 'schemaVersion=1'
-assert_contains "$TEST_ROOT/built-bundle/BUNDLE-METADATA" 'redisVersion=8.2.9'
+assert_contains "$TEST_ROOT/built-bundle/BUNDLE-METADATA" 'redisVersion=8.2.13'
 (cd "$TEST_ROOT/built-bundle" && sha256sum --strict --check SHA256SUMS >/dev/null) \
     || fail 'built Redis deployment bundle failed checksum verification'
 printf '\nDirty source sentinel.\n' >> "$TEST_ROOT/bundle-source/redis/README.md"
