@@ -556,6 +556,10 @@ jobs:
                 "include includes/wordpress-by-tag.conf;" \
                 /tmp/nginx-safe/sites/sample_wp.conf
               nginx -t -p /tmp/nginx-safe/ -c nginx.conf
+              # Record actual drop decisions only in the disposable runtime copy.
+              # The source includes deliberately disable logging for these probes.
+              sed -i "s|^    access_log off;|    access_log /var/log/nginx/ci-guards.log main;|" \
+                /tmp/nginx-safe/includes/block-{cgi,php,project-files}.conf
               /workspace/tests/nginx-runtime /tmp/nginx-safe
 
               cp -R /profile-cache/. /tmp/nginx-cache/
