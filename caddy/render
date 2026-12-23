@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+
+#
+# Author: Michael Welter <me@mikinho.com> - https://github.com/mikinho
+#
+
+"""Render a private, new Caddy candidate directory; never install or activate."""
+
+import argparse
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import sys
+
+SOURCE = Path(__file__).resolve().parent
+
+
+def hostname(value):
+    if len(value) > 253 or "." not in value or any(
+        not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+        for label in value.split(".")
+    ):
+        raise argparse.ArgumentTypeError("use one lowercase DNS hostname, without a wildcard or port")
+    try:
+        ipaddress.ip_address(value)
+    except ValueError:
+        return value
+    raise argparse.ArgumentTypeError("use a DNS hostname, not an IP address")
+
+
+def loopback(value):
+    match = re.fullmatch(r"(127\.0\.0\.1|\[::1\]):([0-9]{1,5})", value)
+    if not match or not 1 <= int(match[2]) <= 65535:
+        raise argparse.ArgumentTypeError("upstream must be 127.0.0.1:PORT or [::1]:PORT")
+    return value
+
+
+def auth_uri(value):
+    if not re.fullmatch(r"/[A-Za-z0-9/._~%?=&+,-]*", value) or value.startswith("//"):
+        raise argparse.ArgumentTypeError("auth URI must be a fixed origin-relative path/query without placeholders")
+    return value
+
+
+def bounded_size(value):
+    try:
+        size = int(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("max body must be an integer byte count") from error
+    if not 1 <= size <= 1073741824:
+        raise argparse.ArgumentTypeError("max body must be 1 through 1073741824 bytes")
+    return size
+
+
+def source_text(relative):
+    path = SOURCE / relative
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("source must be a regular file: " + relative)
+    return path.read_text()
+
+
+def substitute(text, values):
+    return re.sub(r"@@([A-Z_]+)@@", lambda match: str(values[match[1]]), text)
+
+
+def fragment(relative, values):
+    # Repository templates carry a six-line filename/author header. Keep the
+    # top-level attribution once, rather than nesting file headers in routes.
+    return substitute("".join(source_text(relative).splitlines(keepends=True)[6:]), values)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", required=True)
+    parser.add_argument("--site", required=True, type=hostname)
+    parser.add_argument("--mode", choices=("deny", "forward-auth", "application-auth"), default="deny")
+    parser.add_argument("--upstream", type=loopback)
+    parser.add_argument("--auth-upstream", type=loopback)
+    parser.add_argument("--auth-uri", type=auth_uri)
+    parser.add_argument("--application-auth-reviewed", action="store_true")
+    parser.add_argument("--max-body", type=bounded_size, default=1048576)
+    parser.add_argument("--http3", action="store_true")
+    args = parser.parse_args()
+    if args.mode == "deny" and (args.upstream or args.auth_upstream or args.auth_uri or args.application_auth_reviewed):
+        parser.error("deny mode does not accept upstream or authentication options")
+    if args.mode != "deny" and not args.upstream:
+        parser.error("proxy modes require --upstream")
+    if args.mode == "forward-auth":
+        if not args.auth_upstream or not args.auth_uri or args.application_auth_reviewed:
+            parser.error("forward-auth requires --auth-upstream and --auth-uri only")
+        if args.auth_upstream == args.upstream:
+            parser.error("auth and application must be separate upstream endpoints")
+    if args.mode == "application-auth" and (
+        not args.application_auth_reviewed or args.auth_upstream or args.auth_uri
+    ):
+        parser.error("application-auth requires --application-auth-reviewed and no auth upstream")
+
+    # Refuse dot paths before normalization and existing/symlinked parents.
+    raw = args.output
+    if not raw or raw.endswith("/") or any(p in (".", "..") for p in raw.split("/")):
+        parser.error("invalid output directory")
+    output = Path(os.path.abspath(raw))
+    if any(p.is_symlink() for p in (output, *output.parents)):
+        parser.error("output and its parents must not be symbolic links")
+    if output.exists() or not output.parent.is_dir():
+        parser.error("output must be new and its parent must already exist")
+
+    values = {
+        "SITE": args.site, "PROTOCOLS": "h1 h2 h3" if args.http3 else "h1 h2",
+        "MAX_BODY": args.max_body, "UPSTREAM": args.upstream,
+        "AUTH_UPSTREAM": args.auth_upstream, "AUTH_URI": args.auth_uri,
+        "STRIP_CREDENTIALS": "\t\t\theader_up -Authorization\n\t\t\theader_up -Cookie" if args.mode == "forward-auth" else "",
+    }
+    handlers = '\t\trespond "Access is not configured." 403\n'
+    if args.mode != "deny":
+        handlers = ""
+        if args.mode == "forward-auth":
+            handlers += fragment("templates/forward-auth.caddy.in", values)
+        handlers += fragment("templates/proxy.caddy.in", values)
+    values["HANDLERS"] = handlers.rstrip()
+    config = substitute(source_text("templates/Caddyfile.in"), values)
+    config = config.replace("#\n\n{\n", "#\n{\n", 1)
+    unit = source_text("systemd/caddy.service")
+    version_check = source_text("check-version")
+    old_mask = os.umask(0o077)
+    created = False
+    try:
+        output.mkdir(mode=0o700)
+        created = True
+        (output / "Caddyfile").write_text(config)
+        (output / "caddy.service").write_text(unit)
+        (output / "check-version").write_text(version_check)
+        (output / "PROFILE.json").write_text(json.dumps({
+            "mode": args.mode, "site": args.site, "upstream": args.upstream,
+            "auth_upstream": args.auth_upstream, "auth_uri": args.auth_uri,
+            "max_body": args.max_body, "http3": args.http3,
+            "minimum_caddy": "2.11.7", "topology": "direct", "activated": False,
+        }, indent=2) + "\n")
+    except BaseException:
+        if created:
+            shutil.rmtree(output)
+        raise
+    finally:
+        os.umask(old_mask)
+    print("Rendered private candidate at " + str(output) + "; no host changes made.")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, KeyError) as error:
+        sys.exit("caddy/render: " + str(error))

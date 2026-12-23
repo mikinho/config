@@ -1,0 +1,38 @@
+#!/usr/bin/env python3
+
+#
+# Author: Michael Welter <me@mikinho.com> - https://github.com/mikinho
+#
+
+"""Reject old, development, prerelease or unreviewed-major Caddy executables."""
+
+import argparse
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+MINIMUM = (2, 11, 7)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--binary", required=True, type=Path)
+    args = parser.parse_args()
+    if not args.binary.is_absolute():
+        parser.error("binary must be an absolute path to the reviewed executable")
+    try:
+        result = subprocess.run([str(args.binary), "version"], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        sys.exit("Caddy version check could not execute the selected binary")
+    match = re.match(r"v(\d+)\.(\d+)\.(\d+)(?:\s|$)", result.stdout)
+    if result.returncode or not match:
+        sys.exit("Caddy version must identify a stable release")
+    version = tuple(map(int, match.groups()))
+    if version[0] != 2 or version < MINIMUM:
+        sys.exit("Caddy version must be >= 2.11.7 and < 3.0.0; review current advisories separately")
+    print("Caddy " + ".".join(map(str, version)) + " meets the baseline version floor")
+
+
+if __name__ == "__main__":
+    main()

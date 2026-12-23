@@ -1,0 +1,25 @@
+# deploy/application/templates/finalizer.path.in
+
+#
+# Author: Michael Welter <me@mikinho.com> - https://github.com/mikinho
+#
+
+[Unit]
+# This watcher starts after normal services. The default Before=paths.target
+# edge would cycle through basic.target and prevent networking/app startup.
+# Retain initialization and shutdown ordering explicitly.
+DefaultDependencies=no
+Requires=sysinit.target
+After=sysinit.target basic.target
+Before=shutdown.target
+Conflicts=shutdown.target
+Description=Watch for the @@APPLICATION_TAG@@ deployment sentinel
+Wants=@@RECOVERY_SERVICE@@
+After=@@RECOVERY_SERVICE@@
+
+[Path]
+PathExists=@@TRIGGER_ROOT@@/inbox/.deploy-done
+Unit=@@FINALIZER_SERVICE@@
+
+[Install]
+WantedBy=multi-user.target

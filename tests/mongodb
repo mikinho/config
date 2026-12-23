@@ -1,0 +1,394 @@
+#!/usr/bin/env sh
+
+#
+# Author: Michael Welter <me@mikinho.com> - https://github.com/mikinho
+#
+
+set -eu
+
+PROGRAM_NAME=${0##*/}
+SCRIPT_DIRECTORY=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+REPOSITORY_ROOT=$(CDPATH='' cd -- "$SCRIPT_DIRECTORY/.." && pwd)
+MONGODB_DIRECTORY=$REPOSITORY_ROOT/mongodb
+INSTALLER=$MONGODB_DIRECTORY/install
+BUNDLE_BUILDER=$MONGODB_DIRECTORY/build-bundle
+SETUP=$MONGODB_DIRECTORY/setup
+VERIFIER=$MONGODB_DIRECTORY/verify
+TLS_RELOADER=$MONGODB_DIRECTORY/reload-tls
+EL9_TEST=$SCRIPT_DIRECTORY/mongodb-el9
+TEST_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/config-mongodb-tests.XXXXXX")
+
+cleanup() {
+    if [ -d "$TEST_ROOT" ]; then
+        rm -rf -- "$TEST_ROOT"
+    fi
+}
+
+fail() {
+    printf '%s: %s\n' "$PROGRAM_NAME" "$*" >&2
+    exit 1
+}
+
+
+assert_contains() {
+    checked_file=$1
+    expected_text=$2
+    grep -F -- "$expected_text" "$checked_file" >/dev/null \
+        || fail "$checked_file is missing: $expected_text"
+}
+
+assert_mongodb_logrotate_header() {
+    logrotate_file=$MONGODB_DIRECTORY/logrotate/mongodb
+
+    [ "$(sed -n '1p' "$logrotate_file")" = '# mongodb/logrotate/mongodb' ] \
+        || fail 'MongoDB logrotate policy is missing its filename header'
+    [ -z "$(sed -n '2p' "$logrotate_file")" ] \
+        || fail 'MongoDB logrotate filename header must be followed by a blank line'
+    [ "$(sed -n '3p' "$logrotate_file")" = '#' ] \
+        || fail 'MongoDB logrotate author block has an invalid opening marker'
+    [ "$(sed -n '4p' "$logrotate_file")" = \
+        '# Author: Michael Welter <me@mikinho.com> - https://github.com/mikinho' ] \
+        || fail 'MongoDB logrotate author block is missing or inconsistent'
+    [ "$(sed -n '5p' "$logrotate_file")" = '#' ] \
+        || fail 'MongoDB logrotate author block has an invalid closing marker'
+    [ -z "$(sed -n '6p' "$logrotate_file")" ] \
+        || fail 'MongoDB logrotate author block must be followed by a blank line'
+}
+
+expect_failure() {
+    expected_message=$1
+    shift
+    if "$@" > "$TEST_ROOT/command.stdout" 2> "$TEST_ROOT/command.stderr"; then
+        fail "command unexpectedly succeeded: $*"
+    fi
+    assert_contains "$TEST_ROOT/command.stderr" "$expected_message"
+}
+
+write_os_release() {
+    release_path=$1
+    release_id=$2
+    release_name=$3
+    release_version=$4
+    printf 'ID=%s\nPRETTY_NAME="%s"\nVERSION_ID="%s"\n' \
+        "$release_id" "$release_name" "$release_version" > "$release_path"
+}
+
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+assert_mongodb_logrotate_header
+python3 "$SCRIPT_DIRECTORY/mongodb-selinux.py"
+
+for entry_point in "$BUNDLE_BUILDER" "$INSTALLER" "$SETUP" "$VERIFIER" "$TLS_RELOADER" "$EL9_TEST"; do
+    [ -x "$entry_point" ] || fail "entry point is not executable: $entry_point"
+    "$entry_point" --help >/dev/null
+    "$entry_point" --check >/dev/null
+done
+
+for javascript_source in \
+    "$MONGODB_DIRECTORY/bootstrap.js" \
+    "$MONGODB_DIRECTORY/add-application-user.js" \
+    "$MONGODB_DIRECTORY/create-backup-user.js" \
+    "$MONGODB_DIRECTORY/certificate-rotation.js" \
+    "$MONGODB_DIRECTORY/reconfigure-member.js" \
+    "$MONGODB_DIRECTORY/verify-backup.js" \
+    "$MONGODB_DIRECTORY/verify-application.js" \
+    "$MONGODB_DIRECTORY/verify-auth.js" \
+    "$MONGODB_DIRECTORY/verify-unauthenticated.js"
+do
+    [ -f "$javascript_source" ] && [ ! -L "$javascript_source" ] \
+        || fail "MongoDB JavaScript source is not a real file: $javascript_source"
+    if command -v node >/dev/null 2>&1; then
+        node --check "$javascript_source"
+    fi
+done
+if command -v node >/dev/null 2>&1; then
+    node "$SCRIPT_DIRECTORY/mongodb-mongosh-compatibility.mjs"
+    node --test "$SCRIPT_DIRECTORY/mongodb-certificate-rotation.mjs"
+fi
+
+write_os_release "$TEST_ROOT/rocky-9" rocky 'Rocky Linux 9.6' 9.6
+write_os_release "$TEST_ROOT/centos-stream-9" centos 'CentOS Stream 9' 9
+write_os_release "$TEST_ROOT/rocky-10" rocky 'Rocky Linux 10.1' 10.1
+
+for supported_release in rocky-9 centos-stream-9; do
+    "$INSTALLER" --plan --os-release "$TEST_ROOT/$supported_release" \
+        --architecture x86_64 > "$TEST_ROOT/$supported_release.plan"
+    assert_contains "$TEST_ROOT/$supported_release.plan" 'MongoDB package series: 8.0 LTS'
+    assert_contains "$TEST_ROOT/$supported_release.plan" 'Reviewed MongoDB package release: 8.0.29'
+    assert_contains "$TEST_ROOT/$supported_release.plan" \
+        '4B0752C1BCA238C0B4EE14DC41DE058A4E7DCA05'
+    assert_contains "$TEST_ROOT/$supported_release.plan" \
+        'https://repo.mongodb.org/yum/redhat/9/mongodb-org/8.0/x86_64/'
+    assert_contains "$TEST_ROOT/$supported_release.plan" \
+        'mongodb-org-server-8.0.29-1.el9.x86_64'
+    assert_contains "$TEST_ROOT/$supported_release.plan" \
+        'mongodb-mongosh-2.10.0-1.el8.x86_64'
+    assert_contains "$TEST_ROOT/$supported_release.plan" \
+        'mongod.service would remain stopped and disabled'
+done
+
+expect_failure 'supported here only on EL9' \
+    "$INSTALLER" --plan --os-release "$TEST_ROOT/rocky-10" --architecture x86_64
+expect_failure 'supported here only on x86_64' \
+    "$INSTALLER" --plan --os-release "$TEST_ROOT/rocky-9" --architecture aarch64
+expect_failure '--architecture is accepted only with --plan' \
+    "$INSTALLER" --architecture x86_64
+
+mkdir -p "$TEST_ROOT/bundle-source/deploy"
+cp -R "$REPOSITORY_ROOT/deploy/lib" "$TEST_ROOT/bundle-source/deploy/lib"
+cp -R "$MONGODB_DIRECTORY" "$TEST_ROOT/bundle-source/mongodb"
+git -C "$TEST_ROOT/bundle-source" init -q
+git -C "$TEST_ROOT/bundle-source" add deploy mongodb
+git -C "$TEST_ROOT/bundle-source" \
+    -c commit.gpgsign=false -c user.name='Config Tests' -c user.email='config-tests@example.invalid' \
+    commit -qm 'test: create clean bundle source'
+"$TEST_ROOT/bundle-source/mongodb/build-bundle" \
+    --output "$TEST_ROOT/built-bundle" > "$TEST_ROOT/build-bundle.stdout"
+assert_contains "$TEST_ROOT/built-bundle/BUNDLE-METADATA" 'schemaVersion=1'
+assert_contains "$TEST_ROOT/built-bundle/BUNDLE-METADATA" 'mongodbVersion=8.0.29'
+python3 "$TEST_ROOT/built-bundle/mongodb/ftdc-policy.py" --check >/dev/null
+assert_contains "$TEST_ROOT/built-bundle/SHA256SUMS" 'mongodb/config_mongodb_ftdc.cil'
+assert_contains "$TEST_ROOT/built-bundle/SHA256SUMS" 'mongodb/ftdc-policy.py'
+[ -x "$TEST_ROOT/built-bundle/mongodb/reload-tls" ] \
+    || fail 'certificate reloader is missing or not executable in the bundle'
+[ -f "$TEST_ROOT/built-bundle/mongodb/lib/tls.sh" ] \
+    && [ -f "$TEST_ROOT/built-bundle/mongodb/certificate-rotation.js" ] \
+    || fail 'certificate rotation dependencies are missing from the bundle'
+(cd "$TEST_ROOT/built-bundle" && sha256sum --strict --check SHA256SUMS >/dev/null) \
+    || fail 'built MongoDB deployment bundle failed checksum verification'
+printf '\nDirty source sentinel.\n' >> "$TEST_ROOT/bundle-source/mongodb/README.md"
+expect_failure 'refusing to build from a dirty worktree' \
+    "$TEST_ROOT/bundle-source/mongodb/build-bundle" \
+    --output "$TEST_ROOT/dirty-bundle"
+
+"$SETUP" --plan --phase initialize \
+    --replica-set example_rs \
+    --admin-user database_admin \
+    --admin-password-file /root/database-admin.password \
+    --application-user example_app \
+    --application-database example_database \
+    --application-password-file /root/example-app.password \
+    > "$TEST_ROOT/initialize.plan"
+assert_contains "$TEST_ROOT/initialize.plan" \
+    'Start a temporary loopback-only replica set named example_rs.'
+assert_contains "$TEST_ROOT/initialize.plan" \
+    'Enable and restart mongod.service, then verify a writable primary and unauthenticated denial.'
+assert_contains "$TEST_ROOT/initialize.plan" \
+    'no password file was read'
+
+"$SETUP" --plan --phase add-application-user --model local \
+    --replica-set example_rs \
+    --admin-user database_admin \
+    --admin-password-file /root/database-admin.password \
+    --application-user second_app \
+    --application-database second_database \
+    --application-password-file /root/second-app.password \
+    > "$TEST_ROOT/add-local-user.plan"
+assert_contains "$TEST_ROOT/add-local-user.plan" \
+    'create second_app with only readWrite on second_database'
+
+"$SETUP" --plan --phase expose-network \
+    --replica-set example_rs \
+    --admin-user database_admin \
+    --admin-password-file /root/database-admin.password \
+    --application-user example_app \
+    --application-database example_database \
+    --application-password-file /root/example-app.password \
+    --bind-address 10.20.30.40 \
+    --member-host mongodb.internal.example \
+    --tls-certificate-key-file /etc/pki/mongodb/server.pem \
+    --tls-ca-file /etc/pki/mongodb/ca.pem \
+    --network-controls-confirmed \
+    --minimum-tls-seconds 7200 \
+    > "$TEST_ROOT/expose-network.plan"
+assert_contains "$TEST_ROOT/expose-network.plan" '7200 seconds remaining'
+assert_contains "$TEST_ROOT/expose-network.plan" \
+    'Install a TLS-required listener on 127.0.0.1,10.20.30.40'
+# Without an explicit margin the plan states the proportional default.
+"$SETUP" --plan --phase expose-network \
+    --replica-set example_rs \
+    --admin-user database_admin \
+    --admin-password-file /root/database-admin.password \
+    --application-user example_app \
+    --application-database example_database \
+    --application-password-file /root/example-app.password \
+    --bind-address 10.20.30.40 \
+    --member-host mongodb.internal.example \
+    --tls-certificate-key-file /etc/pki/mongodb/server.pem \
+    --tls-ca-file /etc/pki/mongodb/ca.pem \
+    --network-controls-confirmed \
+    > "$TEST_ROOT/expose-network-default.plan"
+assert_contains "$TEST_ROOT/expose-network-default.plan" \
+    'the greater of 3600 seconds and one tenth of the certificate lifetime remaining'
+assert_contains "$TEST_ROOT/expose-network.plan" \
+    'Advertise mongodb.internal.example:27017 as the sole replica-set member'
+assert_contains "$TEST_ROOT/expose-network.plan" \
+    'allowed-source and denied-source path evidence'
+
+"$SETUP" --plan --phase add-application-user --model network \
+    --replica-set example_rs \
+    --admin-user database_admin \
+    --admin-password-file /root/database-admin.password \
+    --application-user second_app \
+    --application-database second_database \
+    --application-password-file /root/second-app.password \
+    --bind-address 10.20.30.40 \
+    --member-host mongodb.internal.example \
+    --tls-certificate-key-file /etc/pki/mongodb/server.pem \
+    --tls-ca-file /etc/pki/mongodb/ca.pem \
+    > "$TEST_ROOT/add-network-user.plan"
+assert_contains "$TEST_ROOT/add-network-user.plan" \
+    'Authenticate to the network model'
+
+"$SETUP" --plan --phase add-backup-user --model network \
+    --replica-set example_rs \
+    --admin-user database_admin \
+    --admin-password-file /root/database-admin.password \
+    --backup-user example_backup \
+    --backup-password-file /root/example-backup.password \
+    --bind-address 10.20.30.40 \
+    --member-host mongodb.internal.example \
+    --tls-certificate-key-file /etc/pki/mongodb/server.pem \
+    --tls-ca-file /etc/pki/mongodb/ca.pem \
+    > "$TEST_ROOT/add-backup-user.plan"
+assert_contains "$TEST_ROOT/add-backup-user.plan" \
+    'create example_backup with only backup@admin'
+assert_contains "$TEST_ROOT/add-backup-user.plan" \
+    'Authenticate to the network model'
+expect_failure 'backup identity options do not apply to --phase add-application-user' \
+    "$SETUP" --plan --phase add-application-user --model local \
+    --replica-set example_rs \
+    --admin-user database_admin \
+    --admin-password-file /root/database-admin.password \
+    --application-user example_app \
+    --application-database example_database \
+    --application-password-file /root/example-app.password \
+    --backup-user example_backup \
+    --backup-password-file /root/example-backup.password
+expect_failure 'application identity options do not apply to --phase add-backup-user' \
+    "$SETUP" --plan --phase add-backup-user --model local \
+    --replica-set example_rs \
+    --admin-user database_admin \
+    --admin-password-file /root/database-admin.password \
+    --backup-user example_backup \
+    --backup-password-file /root/example-backup.password \
+    --application-user example_app
+
+expect_failure 'requires --network-controls-confirmed' \
+    "$SETUP" --plan --phase expose-network \
+    --replica-set example_rs \
+    --admin-user database_admin \
+    --admin-password-file /root/database-admin.password \
+    --application-user example_app \
+    --application-database example_database \
+    --application-password-file /root/example-app.password \
+    --bind-address 10.20.30.40 \
+    --member-host mongodb.internal.example \
+    --tls-certificate-key-file /etc/pki/mongodb/server.pem \
+    --tls-ca-file /etc/pki/mongodb/ca.pem
+expect_failure 'RFC 1918 private address' \
+    "$SETUP" --plan --phase expose-network \
+    --replica-set example_rs \
+    --admin-user database_admin \
+    --admin-password-file /root/database-admin.password \
+    --application-user example_app \
+    --application-database example_database \
+    --application-password-file /root/example-app.password \
+    --bind-address 203.0.113.10 \
+    --member-host mongodb.internal.example \
+    --tls-certificate-key-file /etc/pki/mongodb/server.pem \
+    --tls-ca-file /etc/pki/mongodb/ca.pem \
+    --network-controls-confirmed
+expect_failure 'stable DNS name with at least two labels' \
+    "$SETUP" --plan --phase expose-network \
+    --replica-set example_rs \
+    --admin-user database_admin \
+    --admin-password-file /root/database-admin.password \
+    --application-user example_app \
+    --application-database example_database \
+    --application-password-file /root/example-app.password \
+    --bind-address 10.20.30.40 \
+    --member-host 10.20.30.40 \
+    --tls-certificate-key-file /etc/pki/mongodb/server.pem \
+    --tls-ca-file /etc/pki/mongodb/ca.pem \
+    --network-controls-confirmed
+expect_failure 'must not be a MongoDB system database' \
+    "$SETUP" --plan --phase initialize \
+    --replica-set example_rs \
+    --admin-user database_admin \
+    --admin-password-file /root/database-admin.password \
+    --application-user example_app \
+    --application-database admin \
+    --application-password-file /root/example-app.password
+expect_failure 'does not accept deployment selections' \
+    "$SETUP" --check --phase initialize
+
+assert_contains "$MONGODB_DIRECTORY/templates/mongod-local.conf.in" \
+    '  bindIp: 127.0.0.1'
+assert_contains "$MONGODB_DIRECTORY/templates/mongod-local.conf.in" \
+    '  authorization: enabled'
+assert_contains "$MONGODB_DIRECTORY/templates/mongod-local.conf.in" \
+    '  logRotate: reopen'
+assert_contains "$MONGODB_DIRECTORY/templates/mongod-local.conf.in" \
+    '  enableLocalhostAuthBypass: false'
+assert_contains "$MONGODB_DIRECTORY/templates/mongod-network.conf.in" \
+    '    mode: requireTLS'
+assert_contains "$MONGODB_DIRECTORY/templates/mongod-network.conf.in" \
+    '    allowConnectionsWithoutCertificates: true'
+assert_contains "$MONGODB_DIRECTORY/templates/mongod-network.conf.in" \
+    '    allowInvalidCertificates: false'
+assert_contains "$MONGODB_DIRECTORY/templates/mongod-network.conf.in" \
+    '  replSetName: @REPLICA_SET@'
+assert_contains "$MONGODB_DIRECTORY/logrotate/mongodb" \
+    '            /usr/bin/systemctl kill --kill-who=main --signal=SIGUSR1 mongod.service'
+assert_contains "$INSTALLER" '%{RSAHEADER:pgpsig}'
+assert_contains "$INSTALLER" 'rpmkeys --checksig'
+assert_contains "$INSTALLER" 'enabled=0'
+assert_contains "$INSTALLER" 'Validated root-owned immutable MongoDB deployment bundle.'
+assert_contains "$SETUP" 'TLS_MINIMUM_REMAINING_SECONDS='
+if grep -E '^TLS_MINIMUM_REMAINING_SECONDS=[0-9]' "$SETUP" "$VERIFIER" >/dev/null 2>&1; then
+    fail 'MongoDB TLS margin must default to the proportional rule, not a fixed number of seconds'
+fi
+# The proportional margin functions are shared by copy with redis/lib/common.sh;
+# any drift between the four copies is a defect.
+extract_margin_functions() {
+    sed -n '/^certificate_time_epoch() {/,/^certificate_required_remaining_seconds() {/p' "$1"
+    sed -n '/^certificate_required_remaining_seconds() {/,/^}/p' "$1"
+}
+extract_margin_functions "$REPOSITORY_ROOT/redis/lib/common.sh" > "$TEST_ROOT/margin-reference"
+[ -s "$TEST_ROOT/margin-reference" ] || fail 'redis/lib/common.sh no longer defines the shared margin functions'
+for margin_copy in "$SETUP" "$VERIFIER" "$MONGODB_DIRECTORY/lib/tls.sh"; do
+    extract_margin_functions "$margin_copy" > "$TEST_ROOT/margin-copy"
+    cmp -s "$TEST_ROOT/margin-reference" "$TEST_ROOT/margin-copy" \
+        || fail "certificate margin functions in $margin_copy differ from redis/lib/common.sh"
+done
+assert_contains "$SETUP" '--minimum-tls-seconds'
+assert_contains "$SETUP" "-untrusted \"\$TLS_CERTIFICATE_KEY_FILE\""
+assert_contains "$VERIFIER" 'TLS_MINIMUM_REMAINING_SECONDS='
+assert_contains "$VERIFIER" 'running MongoDB process must use umask 0077'
+assert_contains "$VERIFIER" "-untrusted \"\$TLS_CERTIFICATE_KEY_FILE\""
+# shellcheck disable=SC2016
+assert_contains "$VERIFIER" 'require_directory_identity "$DATA_DIRECTORY" mongod:mongod:750'
+assert_contains "$VERIFIER" 'ps -e -o label= -o comm='
+assert_contains "$VERIFIER" 'THP defrag=defer+madvise'
+assert_contains "$VERIFIER" 'THP max_ptes_none=0'
+assert_contains "$VERIFIER" 'vm.overcommit_memory=1'
+if grep -F 'ps -eZ -o label=,comm=' "$VERIFIER" >/dev/null; then
+    fail 'MongoDB verifier still uses the non-portable ps option combination'
+fi
+if grep -F 'checkend 2592000' "$SETUP" "$VERIFIER" >/dev/null 2>&1; then
+    fail 'MongoDB TLS validation still requires an impossible 30-day margin'
+fi
+if grep -F '%{SIGPGP:pgpsig}' "$INSTALLER" >/dev/null 2>&1; then
+    fail 'MongoDB installer still uses the empty SIGPGP field'
+fi
+
+python3 "$SCRIPT_DIRECTORY/client-neutrality.py" mongodb
+if grep -R -E -- '--password([ =]|$)' "$MONGODB_DIRECTORY" >/dev/null 2>&1; then
+    fail 'MongoDB component places a password in a command-line option'
+fi
+
+printf 'Validated MongoDB 8.0 installer, initialized replica-set setup plans, and deployment-model guards.\n'

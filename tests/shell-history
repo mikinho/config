@@ -1,0 +1,268 @@
+#!/usr/bin/env sh
+
+#
+# Author: Michael Welter <me@mikinho.com> - https://github.com/mikinho
+#
+
+# Interactive Bash is intentional in the behavioral checks below.
+# shellcheck disable=SC2016
+
+set -eu
+
+PROGRAM_NAME=${0##*/}
+SCRIPT_DIRECTORY=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+REPOSITORY_ROOT=$(CDPATH='' cd -- "$SCRIPT_DIRECTORY/.." && pwd)
+TEST_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/config-shell-history.XXXXXX")
+SHELL_SETUP=$REPOSITORY_ROOT/shell/setup
+POLICY_SOURCE=$REPOSITORY_ROOT/shell/profile.d/90-no-persistent-history.sh
+UMASK_SOURCE=$REPOSITORY_ROOT/shell/profile.d/80-admin-umask.sh
+PROMPT_SOURCE=$REPOSITORY_ROOT/shell/profile.d/70-managed-environment-prompt.sh
+HOST_VERIFIER=$REPOSITORY_ROOT/deploy/verify-deployment
+
+cleanup() {
+    if [ -d "$TEST_ROOT" ]; then
+        rm -rf -- "$TEST_ROOT"
+    fi
+}
+
+fail() {
+    printf '%s: %s\n' "$PROGRAM_NAME" "$*" >&2
+    exit 1
+}
+
+expect_failure() {
+    expected_message=$1
+    shift
+    if "$@" >"$TEST_ROOT/command.stdout" 2>"$TEST_ROOT/command.stderr"; then
+        fail "command unexpectedly succeeded: $*"
+    fi
+    grep -F -- "$expected_message" "$TEST_ROOT/command.stderr" >/dev/null \
+        || fail "command failed without expected message: $expected_message"
+}
+
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+[ -x "$SHELL_SETUP" ] || fail "shell setup is not executable"
+[ -f "$POLICY_SOURCE" ] && [ ! -L "$POLICY_SOURCE" ] \
+    || fail "shell policy source is not a regular file"
+[ -f "$UMASK_SOURCE" ] && [ ! -L "$UMASK_SOURCE" ] \
+    || fail "umask policy source is not a regular file"
+[ -f "$PROMPT_SOURCE" ] && [ ! -L "$PROMPT_SOURCE" ] \
+    || fail "prompt policy source is not a regular file"
+
+"$SHELL_SETUP" --help >/dev/null
+"$SHELL_SETUP" --check >/dev/null
+if grep -F -- 'case "$PS1" in *'"'"'[PROD ROOT]'"'"'*)' \
+    "$SHELL_SETUP" >/dev/null; then
+    fail "shell setup embeds a single-quoted PROD root prompt inside bash -lic"
+fi
+grep -F -- 'case "$PS1" in *"[PROD ROOT]"*)' \
+    "$SHELL_SETUP" >/dev/null \
+    || fail "shell setup omits the quote-safe PROD root prompt validation"
+"$SHELL_SETUP" --plan --environment TEST > "$TEST_ROOT/setup.plan"
+grep -F -- '/etc/profile.d/90-no-persistent-history.sh' \
+    "$TEST_ROOT/setup.plan" >/dev/null \
+    || fail "shell setup plan omitted the managed target"
+grep -F -- '/etc/profile.d/80-admin-umask.sh' \
+    "$TEST_ROOT/setup.plan" >/dev/null \
+    || fail "shell setup plan omitted the umask target"
+grep -F -- '/etc/profile.d/70-managed-environment-prompt.sh' \
+    "$TEST_ROOT/setup.plan" >/dev/null \
+    || fail "shell setup plan omitted the prompt target"
+grep -F -- '/etc/managed-environment' "$TEST_ROOT/setup.plan" >/dev/null \
+    || fail "shell setup plan omitted the environment classification"
+"$SHELL_SETUP" --plan --environment TEST \
+    --replace /etc/profile.d/00-legacy-history.sh \
+    > "$TEST_ROOT/replacement.plan"
+grep -F -- 'rm -f -- /etc/profile.d/00-legacy-history.sh' \
+    "$TEST_ROOT/replacement.plan" >/dev/null \
+    || fail "shell setup replacement plan omitted the legacy target"
+expect_failure \
+    'replacement must name one .sh file directly under /etc/profile.d' \
+    "$SHELL_SETUP" --plan --environment TEST --replace /tmp/legacy-history.sh
+expect_failure \
+    'replacement must name one .sh file directly under /etc/profile.d' \
+    "$SHELL_SETUP" --plan --environment TEST \
+    --replace /etc/profile.d/nested/legacy-history.sh
+expect_failure \
+    'replacement policy must differ from the managed targets' \
+    "$SHELL_SETUP" --plan --environment TEST \
+    --replace /etc/profile.d/90-no-persistent-history.sh
+expect_failure \
+    'replacement policy must differ from the managed targets' \
+    "$SHELL_SETUP" --plan --environment TEST \
+    --replace /etc/profile.d/80-admin-umask.sh
+expect_failure \
+    '--environment PROD|TEST|DEV is required' \
+    "$SHELL_SETUP" --plan
+expect_failure \
+    'unsupported managed environment' \
+    "$SHELL_SETUP" --plan --environment STAGING
+expect_failure \
+    '--check does not accept deployment selections' \
+    "$SHELL_SETUP" --check --environment TEST
+
+bash --noprofile --norc -c '
+    umask 0022
+    . "$1"
+    [ "$(umask)" = 0022 ]
+' sh "$UMASK_SOURCE" \
+    || fail "umask policy changed a non-interactive Bash shell"
+
+for umask_case in 0002:0027 0022:0027 0027:0027 0037:0037 0077:0077; do
+    initial_umask=${umask_case%:*}
+    expected_umask=${umask_case#*:}
+    bash --noprofile --norc -ic '
+        umask "$2"
+        . "$1"
+        [ "$(umask)" = "$3" ]
+    ' sh "$UMASK_SOURCE" "$initial_umask" "$expected_umask" \
+        >/dev/null 2>&1 \
+        || fail "umask policy failed $initial_umask to $expected_umask"
+done
+
+bash --noprofile --norc -c '
+    HISTFILE=/tmp/noninteractive-history
+    HISTSIZE=41
+    . "$1"
+    [ "$HISTFILE" = /tmp/noninteractive-history ]
+    [ "$HISTSIZE" = 41 ]
+' sh "$POLICY_SOURCE" \
+    || fail "policy changed non-interactive Bash state"
+
+mkdir -p "$TEST_ROOT/home"
+HOME=$TEST_ROOT/home bash --noprofile --norc -ic '
+    HISTFILE=$HOME/.bash_history
+    HISTSIZE=41
+    . "$1"
+    [ "$HISTFILE" = /dev/null ]
+    [ "$HISTSIZE" = 41 ]
+    case $(declare -p HISTFILE 2>/dev/null) in
+        "declare -"*r*" HISTFILE="*) ;;
+        *) exit 1 ;;
+    esac
+    history -s "config-shell-history-test"
+    history -w
+' sh "$POLICY_SOURCE" >/dev/null 2>&1 \
+    || fail "policy did not retain in-session history without persistence"
+[ ! -e "$TEST_ROOT/home/.bash_history" ] \
+    || fail "interactive policy created a persistent Bash history file"
+
+# Run the actual host check with controlled startup files and real interactive
+# Bash parsing. The wrapper replaces login startup discovery, so these tests
+# never source or change the developer's profile or history files.
+mkdir -p "$TEST_ROOT/bin"
+cat > "$TEST_ROOT/bin/bash" <<'EOF'
+#!/bin/sh
+case "$1" in
+    -lic) SHELL_TEST_LEVEL=login ;;
+    -ic) SHELL_TEST_LEVEL=child ;;
+    *) exit 2 ;;
+esac
+shift
+export SHELL_TEST_LEVEL
+exec "$REAL_BASH" --noprofile --rcfile "$SHELL_TEST_RC" -ic "$@"
+EOF
+chmod 0755 "$TEST_ROOT/bin/bash"
+cat > "$TEST_ROOT/controlled.bashrc" <<'EOF'
+umask 0022
+HISTFILE=$HOME/.bash_history
+HISTSIZE=1000
+. "$UMASK_SOURCE"
+case "$SHELL_TEST_CASE:$SHELL_TEST_LEVEL" in
+    persistent-history:*) ;;
+    writable-history:* | child-writable-history:child)
+        HISTFILE=/dev/null
+        export HISTFILE
+        trap 'declare -p HISTFILE > "$SHELL_ATTRIBUTE_TRACE"' EXIT
+        ;;
+    *) . "$POLICY_SOURCE" ;;
+esac
+PS1="[$EXPECTED_MANAGED_ENVIRONMENT ROOT] \\u@\\h:\\w# "
+case "$SHELL_TEST_CASE:$SHELL_TEST_LEVEL" in
+    weak-login-mask:login | weak-child-mask:child) umask 0022 ;;
+    empty-history:*) HISTSIZE=0 ;;
+    wrong-prompt:*) PS1='unclassified prompt' ;;
+esac
+EOF
+cat > "$TEST_ROOT/host-shell-harness" <<'EOF'
+set -eu
+set -f
+FAILED_CHECKS=0
+fail_msg() { FAILED_CHECKS=$((FAILED_CHECKS + 1)); }
+pass_msg() { :; }
+# Map the isolated fixture's ownership to the host's required root identity.
+stat() { printf 'root:root:644\n'; }
+EOF
+sed -n '/^check_shell_history() {/,/^}/p' "$HOST_VERIFIER" \
+    >> "$TEST_ROOT/host-shell-harness"
+printf '%s\n' 'check_shell_history' '[ "$FAILED_CHECKS" -eq 0 ]' \
+    >> "$TEST_ROOT/host-shell-harness"
+printf '%s\n' 'set -eu' 'set -f' 'fail() { exit 1; }' \
+    > "$TEST_ROOT/setup-shell-harness"
+sed -n '/^validate_login_behavior() {/,/^}/p' "$SHELL_SETUP" \
+    >> "$TEST_ROOT/setup-shell-harness"
+printf '%s\n' 'validate_login_behavior' >> "$TEST_ROOT/setup-shell-harness"
+
+run_shell_check() {
+    shell_test_case=$1
+    env PATH="$TEST_ROOT/bin:$PATH" HOME="$TEST_ROOT/home" \
+        REAL_BASH="$(command -v bash)" \
+        SHELL_TEST_RC="$TEST_ROOT/controlled.bashrc" \
+        SHELL_TEST_CASE="$shell_test_case" \
+        SHELL_ATTRIBUTE_TRACE="$TEST_ROOT/history-attributes" \
+        ENVIRONMENT="$shell_test_environment" \
+        SHELL_ENVIRONMENT="$TEST_ROOT/managed-environment" \
+        SHELL_PROMPT_POLICY="$PROMPT_SOURCE" \
+        SHELL_UMASK_POLICY="$UMASK_SOURCE" \
+        SHELL_HISTORY_POLICY="$POLICY_SOURCE" \
+        UMASK_SOURCE="$UMASK_SOURCE" POLICY_SOURCE="$POLICY_SOURCE" \
+        sh "$TEST_ROOT/$shell_test_harness-shell-harness" > "$TEST_ROOT/host-shell.stdout" \
+        2> "$TEST_ROOT/host-shell.stderr"
+}
+
+for shell_test_harness in host setup; do
+    for shell_test_environment in PROD TEST; do
+        printf '%s\n' "$shell_test_environment" > "$TEST_ROOT/managed-environment"
+        run_shell_check valid \
+            || fail "$shell_test_harness rejected valid $shell_test_environment shell policies"
+        for shell_test_case in weak-login-mask weak-child-mask empty-history \
+            persistent-history wrong-prompt writable-history child-writable-history
+        do
+            if run_shell_check "$shell_test_case"; then
+                fail "$shell_test_harness accepted $shell_test_environment $shell_test_case"
+            fi
+            if [ "$shell_test_case" = writable-history ] \
+                || [ "$shell_test_case" = child-writable-history ]; then
+                grep -Fx 'declare -x HISTFILE="/dev/null"' \
+                    "$TEST_ROOT/history-attributes" >/dev/null \
+                    || fail "$shell_test_harness modified the HISTFILE read-only attribute"
+                rm "$TEST_ROOT/history-attributes"
+            fi
+        done
+    done
+done
+
+fixture_root=$TEST_ROOT/repository
+mkdir -p "$fixture_root/shell/profile.d"
+cp "$SHELL_SETUP" "$fixture_root/shell/setup"
+chmod 0755 "$fixture_root/shell/setup"
+ln -s /etc/passwd \
+    "$fixture_root/shell/profile.d/90-no-persistent-history.sh"
+cp "$UMASK_SOURCE" "$fixture_root/shell/profile.d/80-admin-umask.sh"
+cp "$PROMPT_SOURCE" \
+    "$fixture_root/shell/profile.d/70-managed-environment-prompt.sh"
+expect_failure \
+    'repository source must be a regular file' \
+    "$fixture_root/shell/setup" --check
+rm "$fixture_root/shell/profile.d/90-no-persistent-history.sh"
+sed '/^[[:space:]]*readonly HISTFILE$/d' "$POLICY_SOURCE" \
+    > "$fixture_root/shell/profile.d/90-no-persistent-history.sh"
+expect_failure \
+    'repository shell policy does not enforce non-persistent interactive history' \
+    "$fixture_root/shell/setup" --check
+
+printf 'Validated administrative Bash umask, history, and setup boundaries.\n'

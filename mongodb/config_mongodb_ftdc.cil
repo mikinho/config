@@ -1,0 +1,9 @@
+; mongodb/config_mongodb_ftdc.cil
+;
+; Author: Michael Welter <me@mikinho.com> - https://github.com/mikinho
+;
+; FTDC calls statfs on mounts and reads filesystem handle counters.
+; Keep sysctl access read-only and NFS state access traversal-only.
+(allow mongod_t sysctl_fs_t (dir (search)))
+(allow mongod_t sysctl_fs_t (file (getattr open read)))
+(allow mongod_t var_lib_nfs_t (dir (search)))

@@ -1,0 +1,62 @@
+# .gitignore
+
+#
+# Author: Michael Welter <me@mikinho.com> - https://github.com/mikinho
+#
+
+# macOS metadata
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+.Spotlight-V100
+.Trashes
+
+# Editor and operating-system temporary files
+*~
+*.swp
+*.swo
+*.tmp
+*.bak
+*.orig
+*.rej
+.idea/
+.vscode/
+
+# Local environment and credential files
+.env
+.env.*
+!.env.example
+!.env.*.example
+.envrc
+*.key
+*.pem
+*.csr
+*.crt
+*.cer
+*.der
+*.p12
+*.pfx
+*.p7b
+*.p7c
+*.jks
+.htpasswd
+.htpasswd.*
+acme.json
+letsencrypt/
+credentials/
+secrets/
+
+# Local working directories
+/production-bootstrap/
+/scratch/
+/.*-hotfix/
+/*.tar.gz
+
+# Runtime artifacts
+/build/
+__pycache__/
+*.py[cod]
+*.log
+*.pid
+*.pid.lock

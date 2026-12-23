@@ -1,0 +1,16 @@
+# caddy/templates/proxy.caddy.in
+
+#
+# Author: Michael Welter <me@mikinho.com> - https://github.com/mikinho
+#
+
+		reverse_proxy @@UPSTREAM@@ {
+			header_up X-Real-IP {remote_host}
+@@STRIP_CREDENTIALS@@
+			transport http {
+				dial_timeout 3s
+				response_header_timeout 60s
+				max_response_header 64KB
+				compression off
+			}
+		}

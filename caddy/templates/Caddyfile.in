@@ -1,0 +1,78 @@
+# caddy/templates/Caddyfile.in
+
+#
+# Author: Michael Welter <me@mikinho.com> - https://github.com/mikinho
+#
+
+{
+	admin unix//run/caddy/admin.sock
+	persist_config off
+	storage file_system /var/lib/caddy/storage
+	log {
+		output stdout
+		format filter {
+			request>headers delete
+			request>uri delete
+			resp_headers delete
+			user_id delete
+			wrap json
+		}
+	}
+	servers {
+		protocols @@PROTOCOLS@@
+		strict_sni_host on
+		max_header_size 32KB
+		timeouts {
+			read_header 10s
+			read_body 60s
+			idle 2m
+		}
+	}
+}
+
+(security_headers) {
+	header {
+		-Server
+		-X-Powered-By
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options nosniff
+		X-Frame-Options DENY
+		Referrer-Policy no-referrer
+		Permissions-Policy "camera=(), microphone=(), geolocation=()"
+		Cache-Control no-store
+		?Content-Security-Policy "default-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+	}
+}
+
+@@SITE@@ {
+	log baseline {
+		output stdout
+		format filter {
+			request>headers delete
+			request>uri delete
+			resp_headers delete
+			user_id delete
+			wrap json
+		}
+	}
+	import security_headers
+	route {
+		request_body {
+			max_size @@MAX_BODY@@
+		}
+		# This direct-edge profile never trusts identity supplied by the client.
+		request_header -Forwarded
+		request_header -X-Forwarded-*
+		request_header -X-Real-IP
+		request_header -X-Auth-*
+		request_header -Remote-User
+		request_header -Remote-Email
+		request_header -Remote-Groups
+		request_header -*_*
+@@HANDLERS@@
+	}
+	handle_errors {
+		import security_headers
+		respond "Request could not be completed." {err.status_code}
+	}
+}

@@ -1,0 +1,252 @@
+#!/usr/bin/env sh
+
+#
+# Author: Michael Welter <me@mikinho.com> - https://github.com/mikinho
+#
+
+set -eu
+
+PROGRAM_NAME=${0##*/}
+SCRIPT_DIRECTORY=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+REPOSITORY_ROOT=$(CDPATH='' cd -- "$SCRIPT_DIRECTORY/.." && pwd)
+SCRATCH_DIR=$(mktemp -d "${TMPDIR:-/tmp}/config-local-tests.XXXXXX")
+
+cleanup() {
+    if [ -d "$SCRATCH_DIR" ]; then
+        rm -rf -- "$SCRATCH_DIR"
+    fi
+}
+
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+fail() {
+    printf '%s: [FAIL] %s\n' "$PROGRAM_NAME" "$*" >&2
+    exit 1
+}
+
+step() {
+    printf '==> %s\n' "$*"
+}
+
+step "Running ShellCheck on shell scripts..."
+if command -v shellcheck >/dev/null 2>&1; then
+    shellcheck \
+        "$REPOSITORY_ROOT/deploy/install-nginx" \
+        "$REPOSITORY_ROOT/deploy/install-php-site" \
+        "$REPOSITORY_ROOT/deploy/install-host-tools" \
+        "$REPOSITORY_ROOT/deploy/verify-deployment" \
+        "$REPOSITORY_ROOT/deploy/certbot-healthcheck" \
+        "$REPOSITORY_ROOT/deploy/lib/platform.sh" \
+        "$REPOSITORY_ROOT/deploy/setup-host" \
+        "$REPOSITORY_ROOT/certbot/install" \
+        "$REPOSITORY_ROOT/certbot/issue" \
+        "$REPOSITORY_ROOT/certbot/setup" \
+        "$REPOSITORY_ROOT/fail2ban/install" \
+        "$REPOSITORY_ROOT/fail2ban/setup" \
+        "$REPOSITORY_ROOT/firewalld/install" \
+        "$REPOSITORY_ROOT/firewalld/setup" \
+        "$REPOSITORY_ROOT/nginx/setup" \
+        "$REPOSITORY_ROOT/nginx/verify-runtime" \
+        "$REPOSITORY_ROOT/mongodb/install" \
+        "$REPOSITORY_ROOT/mongodb/build-bundle" \
+        "$REPOSITORY_ROOT/mongodb/setup" \
+        "$REPOSITORY_ROOT/mongodb/verify" \
+        "$REPOSITORY_ROOT/mongodb/reload-tls" \
+        "$REPOSITORY_ROOT/mongodb/lib/tls.sh" \
+        "$REPOSITORY_ROOT/monit/install" \
+        "$REPOSITORY_ROOT/monit/lib/version.sh" \
+        "$REPOSITORY_ROOT/monit/lib/security.sh" \
+        "$REPOSITORY_ROOT/monit/setup" \
+        "$REPOSITORY_ROOT/monit/verify" \
+        "$REPOSITORY_ROOT/redis/install" \
+        "$REPOSITORY_ROOT/redis/build-bundle" \
+        "$REPOSITORY_ROOT/redis/reload-tls" \
+        "$REPOSITORY_ROOT/redis/setup" \
+        "$REPOSITORY_ROOT/redis/verify" \
+        "$REPOSITORY_ROOT/redis/lib/common.sh" \
+        "$REPOSITORY_ROOT/smallstep-ca/install" \
+        "$REPOSITORY_ROOT/smallstep-ca/setup" \
+        "$REPOSITORY_ROOT/smallstep-ca/verify" \
+        "$REPOSITORY_ROOT/smallstep-ca/validate-policy" \
+        "$REPOSITORY_ROOT/smallstep-ca/lib/systemd.sh" \
+        "$REPOSITORY_ROOT/packages/rsync/build-el9" \
+        "$REPOSITORY_ROOT/selinux/apply-nginx-policy" \
+        "$REPOSITORY_ROOT/selinux/install" \
+        "$REPOSITORY_ROOT/selinux/setup" \
+        "$REPOSITORY_ROOT/shell/setup" \
+        "$REPOSITORY_ROOT/shell/verify" \
+        "$REPOSITORY_ROOT/shell/profile.d/70-managed-environment-prompt.sh" \
+        "$REPOSITORY_ROOT/shell/profile.d/80-admin-umask.sh" \
+        "$REPOSITORY_ROOT/shell/profile.d/90-no-persistent-history.sh" \
+        "$REPOSITORY_ROOT/ssh/install" \
+        "$REPOSITORY_ROOT/ssh/setup" \
+        "$REPOSITORY_ROOT/tailscale/install" \
+        "$REPOSITORY_ROOT/tailscale/setup" \
+        "$REPOSITORY_ROOT/terminal/install" \
+        "$REPOSITORY_ROOT/terminal/verify" \
+        "$REPOSITORY_ROOT/tests/bundle-builder-stat" \
+        "$REPOSITORY_ROOT/tests/certbot-installer" \
+        "$REPOSITORY_ROOT/tests/certbot-issue" \
+        "$REPOSITORY_ROOT/tests/config-conventions" \
+        "$REPOSITORY_ROOT/tests/deploy-renderers" \
+        "$REPOSITORY_ROOT/tests/fail2ban-installer" \
+        "$REPOSITORY_ROOT/tests/gitleaks" \
+        "$REPOSITORY_ROOT/tests/health-verifiers" \
+        "$REPOSITORY_ROOT/tests/host-setup" \
+        "$REPOSITORY_ROOT/tests/nginx-setup" \
+        "$REPOSITORY_ROOT/tests/nginx-runtime" \
+        "$REPOSITORY_ROOT/tests/nginx-runtime-processes" \
+        "$REPOSITORY_ROOT/tests/nginx-runtime-verifier" \
+        "$REPOSITORY_ROOT/tests/nginx-systemd-runtime" \
+        "$REPOSITORY_ROOT/tests/mongodb" \
+        "$REPOSITORY_ROOT/tests/mongodb-el9" \
+        "$REPOSITORY_ROOT/tests/monit" \
+        "$REPOSITORY_ROOT/tests/redis" \
+        "$REPOSITORY_ROOT/tests/redis-el9" \
+        "$REPOSITORY_ROOT/tests/redis-runtime" \
+        "$REPOSITORY_ROOT/tests/redis-package-el9" \
+        "$REPOSITORY_ROOT/tests/smallstep-ca" \
+        "$REPOSITORY_ROOT/tests/smallstep-ca-systemd" \
+        "$REPOSITORY_ROOT/tests/rsync-packaging" \
+        "$REPOSITORY_ROOT/tests/run-all-local" \
+        "$REPOSITORY_ROOT/tests/script-conventions" \
+        "$REPOSITORY_ROOT/tests/shell-history" \
+        "$REPOSITORY_ROOT/tests/shell-prompt" \
+        "$REPOSITORY_ROOT/tests/shell-verifier" \
+        "$REPOSITORY_ROOT/tests/terminal-readiness" \
+        "$REPOSITORY_ROOT/tests/tailscale"
+    printf 'ShellCheck passed with 0 warnings.\n'
+else
+    printf 'Notice: shellcheck not found in PATH; skipping static shell analysis.\n'
+fi
+
+step "Validating deployment profile assignments..."
+"$REPOSITORY_ROOT/deploy/install-nginx" --check
+
+step "Validating repository script conventions..."
+"$REPOSITORY_ROOT/tests/script-conventions"
+
+step "Validating repository configuration conventions..."
+"$REPOSITORY_ROOT/tests/config-conventions"
+
+step "Validating private audit configuration and client-neutral tracked content..."
+PYTHONDONTWRITEBYTECODE=1 python3 "$REPOSITORY_ROOT/tests/private-identifiers.py"
+PYTHONDONTWRITEBYTECODE=1 python3 "$REPOSITORY_ROOT/tests/client-neutrality.py"
+
+step "Validating public signing-key secret-scan exceptions..."
+if [ -n "${GITLEAKS_BIN:-}" ] || command -v gitleaks >/dev/null 2>&1; then
+    "$REPOSITORY_ROOT/tests/gitleaks"
+else
+    printf 'Notice: gitleaks is unavailable; the dedicated CI secret-scan job runs this gate.\n'
+fi
+
+step "Validating gold application deployment profiles..."
+python3 "$REPOSITORY_ROOT/tests/application-deployment-standard.py"
+python3 "$REPOSITORY_ROOT/deploy/application/validate_profile.py" \
+    "$REPOSITORY_ROOT/deploy/application/profiles/example_node_app.json" >/dev/null
+
+step "Exercising gold application deployment transactions..."
+python3 "$REPOSITORY_ROOT/tests/application-deployment-transactions.py"
+
+step "Running deployment renderer and path boundary tests..."
+"$REPOSITORY_ROOT/tests/deploy-renderers"
+
+step "Running Caddy candidate and authentication-boundary tests..."
+if [ -n "${CADDY_BIN:-}" ]; then
+    "$REPOSITORY_ROOT/tests/caddy" --caddy-bin "$CADDY_BIN"
+else
+    "$REPOSITORY_ROOT/tests/caddy"
+    printf 'Notice: set CADDY_BIN to a reviewed Caddy >= 2.11.7 for real TLS/auth tests.\n'
+fi
+
+step "Running Certbot installer routing tests..."
+"$REPOSITORY_ROOT/tests/certbot-installer"
+
+step "Running Certbot first-lineage issuance tests..."
+"$REPOSITORY_ROOT/tests/certbot-issue"
+
+step "Running Fail2ban installer routing tests..."
+"$REPOSITORY_ROOT/tests/fail2ban-installer"
+
+step "Running component and host setup tests..."
+"$REPOSITORY_ROOT/tests/host-setup"
+
+step "Running the nginx Node Unix-socket echo fixture tests..."
+node --test "$REPOSITORY_ROOT/tests/nginx-node-echo.test.mjs"
+
+step "Running isolated nginx capacity and restart regression tests..."
+"$REPOSITORY_ROOT/tests/nginx-setup"
+"$REPOSITORY_ROOT/tests/nginx-runtime-processes"
+"$REPOSITORY_ROOT/tests/nginx-runtime-verifier"
+"$REPOSITORY_ROOT/tests/nginx-systemd-runtime" --check
+
+step "Running interactive shell history tests..."
+"$REPOSITORY_ROOT/tests/shell-history"
+
+step "Running trusted environment prompt tests..."
+"$REPOSITORY_ROOT/tests/shell-prompt"
+
+step "Running shell startup and PATH integrity tests..."
+"$REPOSITORY_ROOT/tests/shell-verifier"
+
+step "Running generic terminal readiness tests..."
+"$REPOSITORY_ROOT/tests/terminal-readiness"
+
+step "Running Tailscale installer and setup tests..."
+"$REPOSITORY_ROOT/tests/tailscale"
+
+step "Validating portable bundle hard-link inspection..."
+"$REPOSITORY_ROOT/tests/bundle-builder-stat"
+
+step "Running MongoDB installer and initialized replica-set model tests..."
+"$REPOSITORY_ROOT/tests/mongodb"
+
+step "Running Monit installer, setup, and operations-standard tests..."
+"$REPOSITORY_ROOT/tests/monit"
+PYTHONDONTWRITEBYTECODE=1 python3 "$REPOSITORY_ROOT/tests/monit-pdf.py"
+
+step "Running Redis installer and single-server security model tests..."
+"$REPOSITORY_ROOT/tests/redis"
+
+step "Running Smallstep CA package and security-model tests..."
+"$REPOSITORY_ROOT/tests/smallstep-ca"
+node "$REPOSITORY_ROOT/tests/smallstep-ca-runtime.mjs" --check
+PYTHONDONTWRITEBYTECODE=1 python3 "$REPOSITORY_ROOT/tests/smallstep-ca-pdf.py"
+
+step "Running strict host and certificate healthcheck tests..."
+"$REPOSITORY_ROOT/tests/health-verifiers"
+
+step "Running rsync packaging contract tests..."
+"$REPOSITORY_ROOT/tests/rsync-packaging"
+
+step "Exercising full profile render..."
+"$REPOSITORY_ROOT/deploy/install-nginx" \
+    --output "$SCRATCH_DIR/nginx-full" \
+    --profile brotli \
+    --profile gzip \
+    --profile post-quantum \
+    --profile quic-bpf \
+    --profile trusted-proxy \
+    --profile websocket \
+    --profile wordpress-cache \
+    --profile zstd >/dev/null
+
+[ -s "$SCRATCH_DIR/nginx-full/quic_host.key" ] \
+    || fail "QUIC host key was not generated in full render"
+[ -s "$SCRATCH_DIR/nginx-full/stubs/http/post-quantum.conf" ] \
+    || fail "post-quantum stub was not installed in full render"
+[ -s "$SCRATCH_DIR/nginx-full/stubs/api/zstd.conf" ] \
+    || fail "zstd API location stub was not installed in full render"
+
+step "Exercising PHP site render..."
+"$REPOSITORY_ROOT/deploy/install-php-site" \
+    --output "$SCRATCH_DIR/php-site" \
+    --tag example_wp >/dev/null
+
+[ -f "$SCRATCH_DIR/php-site/etc/php-fpm.d/sites/example_wp.conf" ] \
+    || fail "PHP site config missing from render"
+
+printf '\nAll local pre-commit checks and tests passed successfully.\n'

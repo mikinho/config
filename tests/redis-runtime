@@ -1,0 +1,372 @@
+#!/usr/bin/env sh
+
+#
+# Author: Michael Welter <me@mikinho.com> - https://github.com/mikinho
+#
+
+# Portable runtime smoke test for the Redis template and ACL contract. CI runs
+# this against the exact reviewed Rocky Linux RPM; local suites use --check.
+
+set -eu
+set -f
+
+PROGRAM_NAME=${0##*/}
+SCRIPT_DIRECTORY=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+REPOSITORY_ROOT=$(CDPATH='' cd -- "$SCRIPT_DIRECTORY/.." && pwd)
+COMMON_LIBRARY=$REPOSITORY_ROOT/redis/lib/common.sh
+LOCAL_CACHE_TEMPLATE=$REPOSITORY_ROOT/redis/templates/redis-local-cache.conf.in
+LOCAL_DURABLE_TEMPLATE=$REPOSITORY_ROOT/redis/templates/redis-local-durable.conf.in
+NETWORK_CACHE_TEMPLATE=$REPOSITORY_ROOT/redis/templates/redis-network-cache.conf.in
+NETWORK_DURABLE_TEMPLATE=$REPOSITORY_ROOT/redis/templates/redis-network-durable.conf.in
+MODE=run
+MODEL=local
+DATA_PROFILE=durable
+TEST_ROOT=
+REDIS_SOCKET=
+ADMIN_PASSWORD='runtime-admin-0123456789-abcdef-0123456789'
+APPLICATION_PASSWORD='runtime-application-0123456789-abcdef-0123456789'
+
+usage() {
+    cat <<EOF
+Usage:
+  $PROGRAM_NAME --check
+  $PROGRAM_NAME [--model local|network] [--data-profile cache|durable]
+
+Runs one isolated Redis process, exercises the managed ACL, and removes all
+transient data. The network model additionally enables a transient loopback TLS
+listener, replaces the certificate in place, reloads the TLS context, proves a
+new handshake serves the renewed leaf without a process restart, and exercises
+Redis's atomic failure path. Redis 8.x, redis-cli, and OpenSSL are required.
+EOF
+}
+
+fail() {
+    printf '%s: %s\n' "$PROGRAM_NAME" "$*" >&2
+    if [ -n "$TEST_ROOT" ] && [ -f "$TEST_ROOT/redis.log" ]; then
+        sed -n '1,160p' "$TEST_ROOT/redis.log" >&2
+    fi
+    exit 1
+}
+
+cleanup() {
+    if [ -n "$REDIS_SOCKET" ] && [ -S "$REDIS_SOCKET" ]; then
+        REDISCLI_AUTH=$ADMIN_PASSWORD redis-cli --no-auth-warning \
+            -s "$REDIS_SOCKET" --user runtime_admin \
+            SHUTDOWN NOSAVE >/dev/null 2>&1 || true
+    fi
+    if [ -n "$TEST_ROOT" ] && [ -d "$TEST_ROOT" ]; then
+        rm -rf -- "$TEST_ROOT"
+    fi
+}
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --check) MODE=check; shift ;;
+        --model)
+            [ "$#" -ge 2 ] || fail "--model requires a value"
+            MODEL=$2
+            shift 2
+            ;;
+        --data-profile)
+            [ "$#" -ge 2 ] || fail "--data-profile requires a value"
+            DATA_PROFILE=$2
+            shift 2
+            ;;
+        --help | -h) usage; exit 0 ;;
+        *) fail "unknown argument: $1" ;;
+    esac
+done
+
+[ -f "$COMMON_LIBRARY" ] && [ ! -L "$COMMON_LIBRARY" ] \
+    || fail "Redis common library must be a regular file"
+for configuration_template in \
+    "$LOCAL_CACHE_TEMPLATE" "$LOCAL_DURABLE_TEMPLATE" \
+    "$NETWORK_CACHE_TEMPLATE" "$NETWORK_DURABLE_TEMPLATE"
+do
+    [ -f "$configuration_template" ] && [ ! -L "$configuration_template" ] \
+        || fail "Redis configuration template must be a regular file"
+done
+
+# shellcheck disable=SC1090
+. "$COMMON_LIBRARY"
+case "$MODEL" in
+    local | network) ;;
+    *) fail "--model must be local or network" ;;
+esac
+redis_validate_data_profile "$DATA_PROFILE"
+
+if [ "$MODE" = check ]; then
+    printf 'Validated Redis runtime smoke-test sources.\n'
+    exit 0
+fi
+
+for required_command in awk cp grep mktemp mv openssl redis-cli redis-server rm sed sha256sum sleep sort tail; do
+    command -v "$required_command" >/dev/null 2>&1 \
+        || fail "required runtime-test command not found: $required_command"
+done
+redis-server --version 2>/dev/null | grep -Eq 'v=8\.[0-9]+\.' \
+    || fail "Redis 8.x is required"
+
+TEST_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/config-redis-runtime.XXXXXX")
+REDIS_SOCKET=$TEST_ROOT/redis.sock
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+umask 077
+
+if [ "$MODEL:$DATA_PROFILE" = local:cache ]; then
+    configuration_template=$LOCAL_CACHE_TEMPLATE
+elif [ "$MODEL:$DATA_PROFILE" = local:durable ]; then
+    configuration_template=$LOCAL_DURABLE_TEMPLATE
+elif [ "$DATA_PROFILE" = cache ]; then
+    configuration_template=$NETWORK_CACHE_TEMPLATE
+else
+    configuration_template=$NETWORK_DURABLE_TEMPLATE
+fi
+if [ "$MODEL" = local ]; then
+    redis_render_configuration local "$DATA_PROFILE" "$configuration_template" \
+        "$TEST_ROOT/redis.conf" 64
+else
+    openssl req -x509 -newkey rsa:2048 -nodes -days 2 \
+        -subj /CN=redis-runtime-ca.invalid \
+        -keyout "$TEST_ROOT/ca.key" -out "$TEST_ROOT/ca.crt" \
+        >/dev/null 2>&1
+    openssl req -new -newkey rsa:2048 -nodes \
+        -subj /CN=redis-runtime.invalid \
+        -keyout "$TEST_ROOT/server.key" -out "$TEST_ROOT/server.csr" \
+        >/dev/null 2>&1
+    printf 'subjectAltName=DNS:redis-runtime.invalid\nextendedKeyUsage=serverAuth\n' \
+        > "$TEST_ROOT/server.ext"
+    openssl x509 -req -days 1 -set_serial 1 \
+        -in "$TEST_ROOT/server.csr" \
+        -CA "$TEST_ROOT/ca.crt" -CAkey "$TEST_ROOT/ca.key" \
+        -extfile "$TEST_ROOT/server.ext" \
+        -out "$TEST_ROOT/server-initial.crt" >/dev/null 2>&1
+    openssl x509 -req -days 1 -set_serial 2 \
+        -in "$TEST_ROOT/server.csr" \
+        -CA "$TEST_ROOT/ca.crt" -CAkey "$TEST_ROOT/ca.key" \
+        -extfile "$TEST_ROOT/server.ext" \
+        -out "$TEST_ROOT/server-renewed.crt" >/dev/null 2>&1
+    cp "$TEST_ROOT/server-initial.crt" "$TEST_ROOT/server.crt"
+    redis_render_configuration network "$DATA_PROFILE" "$configuration_template" \
+        "$TEST_ROOT/redis.conf" 64 127.0.0.2 \
+        "$TEST_ROOT/server.crt" "$TEST_ROOT/server.key" "$TEST_ROOT/ca.crt"
+fi
+sed \
+    -e "s|dir /var/lib/redis|dir $TEST_ROOT|" \
+    -e "s|aclfile /etc/redis/users.acl|aclfile $TEST_ROOT/users.acl|" \
+    -e "s|unixsocket /run/redis/redis.sock|unixsocket $REDIS_SOCKET|" \
+    -e 's|^bind 127\.0\.0\.1 127\.0\.0\.2$|bind 127.0.0.1|' \
+    -e 's|^port 6379$|port 0|' \
+    -e 's|^tls-port 6379$|tls-port 0|' \
+    "$TEST_ROOT/redis.conf" > "$TEST_ROOT/redis.runtime.conf"
+
+admin_hash=$(redis_password_hash "$ADMIN_PASSWORD")
+application_hash=$(redis_password_hash "$APPLICATION_PASSWORD")
+redis_default_acl_line > "$TEST_ROOT/users.acl"
+redis_admin_acl_line runtime_admin "$admin_hash" >> "$TEST_ROOT/users.acl"
+redis_application_acl_line runtime_app "$application_hash" runtime_app runtime_app \
+    >> "$TEST_ROOT/users.acl"
+
+start_runtime() {
+    redis-server "$TEST_ROOT/redis.runtime.conf" \
+        --daemonize yes \
+        --supervised no \
+        --pidfile "$TEST_ROOT/redis.pid" \
+        --logfile "$TEST_ROOT/redis.log"
+    runtime_attempt=0
+    while [ "$runtime_attempt" -lt 50 ]; do
+        if REDISCLI_AUTH=$ADMIN_PASSWORD redis-cli --no-auth-warning \
+            -s "$REDIS_SOCKET" --user runtime_admin PING 2>/dev/null \
+            | grep -Fx PONG >/dev/null; then
+            return 0
+        fi
+        sleep 0.1
+        runtime_attempt=$((runtime_attempt + 1))
+    done
+    fail "Redis runtime did not become ready"
+}
+
+start_runtime
+
+redis_cli_admin() {
+    REDISCLI_AUTH=$ADMIN_PASSWORD redis-cli --no-auth-warning \
+        -s "$REDIS_SOCKET" --user runtime_admin "$@"
+}
+
+redis_cli_application() {
+    REDISCLI_AUTH=$APPLICATION_PASSWORD redis-cli --no-auth-warning \
+        -s "$REDIS_SOCKET" --user runtime_app "$@"
+}
+
+served_tls_serial() {
+    served_tls_port=$1
+    openssl s_client \
+        -connect "127.0.0.1:$served_tls_port" \
+        -servername redis-runtime.invalid \
+        -CAfile "$TEST_ROOT/ca.crt" \
+        -verify_return_error < /dev/null 2>/dev/null \
+        | openssl x509 -noout -serial
+}
+
+redis_cli_admin PING | grep -Fx PONG >/dev/null \
+    || fail "administrative authentication failed"
+redis_cli_application SET runtime_app:key verified | grep -Fx OK >/dev/null \
+    || fail "application write failed"
+[ "$(redis_cli_application EVAL 'return redis.call("GET", KEYS[1])' \
+    1 runtime_app:key)" = verified ] \
+    || fail "application Lua read failed"
+redis_cli_application PUBLISH runtime_app:channel verified \
+    | grep -Eq '^[0-9]+$' \
+    || fail "application publish failed"
+redis_cli_application CLIENT INFO | grep -F 'id=' >/dev/null \
+    || fail "application CLIENT INFO failed"
+
+redis-cli -s "$REDIS_SOCKET" PING 2>&1 | grep -F NOAUTH >/dev/null \
+    || fail "default user is not disabled"
+redis-cli -s "$REDIS_SOCKET" AUTH default runtime-negative-auth 2>&1 \
+    | grep -F WRONGPASS >/dev/null \
+    || fail "default-user authentication was not denied"
+redis_cli_application SET outside:key denied 2>&1 | grep -F NOPERM >/dev/null \
+    || fail "cross-prefix write was not denied"
+redis_cli_application KEYS '*' 2>&1 | grep -F NOPERM >/dev/null \
+    || fail "whole-database key enumeration was not denied"
+redis_cli_application CONFIG GET '*' 2>&1 | grep -F NOPERM >/dev/null \
+    || fail "application CONFIG was not denied"
+redis_cli_application SELECT 0 2>&1 | grep -F NOPERM >/dev/null \
+    || fail "logical-database selection was not denied"
+redis_cli_application VADD runtime_app:vectors VALUES 2 1 2 element 2>&1 \
+    | grep -F NOPERM >/dev/null \
+    || fail "vector-set command was not denied"
+module_command_result=$(redis_cli_admin MODULE LOAD /config-standard-not-present.so 2>&1 || true)
+printf '%s\n' "$module_command_result" \
+    | grep -Eiq 'module command.*not allowed|unknown command.*module' \
+    || fail "runtime MODULE command is not disabled: $module_command_result"
+debug_command_result=$(redis_cli_admin DEBUG HELP 2>&1 || true)
+printf '%s\n' "$debug_command_result" \
+    | grep -Eiq 'debug command.*not allowed|unknown command.*debug' \
+    || fail "runtime DEBUG command is not disabled: $debug_command_result"
+
+module_names=$(redis_cli_admin INFO MODULES \
+    | awk -F'[=,]' '/^module:name=/ { print $2 }' | sort -u)
+case "$module_names" in
+    '' | vectorset) ;;
+    *) fail "unapproved loadable module is active: $module_names" ;;
+esac
+[ "$(redis_cli_admin CONFIG GET databases | tail -n 1)" = 1 ] \
+    || fail "runtime does not expose exactly one logical database"
+if [ "$DATA_PROFILE" = cache ]; then
+    [ "$(redis_cli_admin CONFIG GET maxmemory-policy | tail -n 1)" = allkeys-lru ] \
+        || fail "runtime cache policy is not allkeys-lru"
+    [ "$(redis_cli_admin CONFIG GET appendonly | tail -n 1)" = no ] \
+        || fail "runtime cache AOF is not disabled"
+    [ -z "$(redis_cli_admin CONFIG GET save | tail -n 1)" ] \
+        || fail "runtime cache RDB schedule is not disabled"
+else
+    [ "$(redis_cli_admin CONFIG GET maxmemory-policy | tail -n 1)" = noeviction ] \
+        || fail "runtime durable policy is not noeviction"
+    [ "$(redis_cli_admin CONFIG GET appendonly | tail -n 1)" = yes ] \
+        || fail "runtime durable AOF is not enabled"
+fi
+
+if [ "$DATA_PROFILE" = durable ]; then
+    # A simple SET would miss the Redis 8.2 internal EXEC ACL replay regression.
+    redis_cli_application --raw > "$TEST_ROOT/transaction.out" <<'COMMANDS'
+MULTI
+SET runtime_app:transaction 41
+INCR runtime_app:transaction
+ZADD runtime_app:transaction-z 1 persisted
+PEXPIRE runtime_app:transaction 600000
+PEXPIRE runtime_app:transaction-z 600000
+EXEC
+COMMANDS
+    [ "$(redis_cli_application GET runtime_app:transaction)" = 42 ] \
+        || fail "transaction did not commit before restart"
+    redis_pid_before=$(cat "$TEST_ROOT/redis.pid")
+    redis_cli_admin SHUTDOWN NOSAVE
+    runtime_attempt=0
+    while [ "$runtime_attempt" -lt 50 ] && [ -S "$REDIS_SOCKET" ]; do
+        sleep 0.1
+        runtime_attempt=$((runtime_attempt + 1))
+    done
+    [ ! -S "$REDIS_SOCKET" ] || fail "Redis did not stop before replay test"
+    start_runtime
+    [ "$(cat "$TEST_ROOT/redis.pid")" != "$redis_pid_before" ] \
+        || fail "AOF test did not start a new Redis process"
+    [ "$(redis_cli_application GET runtime_app:transaction)" = 42 ] \
+        || fail "AOF transaction value did not survive restart"
+    [ "$(redis_cli_application ZSCORE runtime_app:transaction-z persisted)" = 1 ] \
+        || fail "AOF transaction sorted-set member did not survive restart"
+    for replay_key in runtime_app:transaction runtime_app:transaction-z; do
+        replay_ttl=$(redis_cli_application PTTL "$replay_key")
+        [ "$replay_ttl" -gt 0 ] && [ "$replay_ttl" -le 600000 ] \
+            || fail "AOF transaction expiry did not survive restart"
+    done
+    if grep -E 'NOPERM|CRITICAL|Error loading data from AOF' "$TEST_ROOT/redis.log" >/dev/null; then
+        fail "Redis logged AOF transaction replay errors"
+    fi
+    redis-cli -s "$REDIS_SOCKET" PING 2>&1 | grep -F NOAUTH >/dev/null \
+        || fail "recovered Redis allowed unauthenticated access"
+    redis-cli -s "$REDIS_SOCKET" AUTH default runtime-negative-auth 2>&1 \
+        | grep -F WRONGPASS >/dev/null \
+        || fail "recovered Redis allowed default-user authentication"
+    redis_cli_application DEL runtime_app:transaction runtime_app:transaction-z >/dev/null
+fi
+
+if [ "$MODEL" = network ]; then
+    runtime_tls_port=$((20000 + ($$ % 20000)))
+    runtime_tls_attempt=0
+    runtime_tls_result=
+    while [ "$runtime_tls_attempt" -lt 50 ]; do
+        runtime_tls_result=$(redis_cli_admin CONFIG SET tls-port \
+            "$runtime_tls_port" 2>&1 || true)
+        [ "$runtime_tls_result" != OK ] || break
+        runtime_tls_port=$((runtime_tls_port + 1))
+        runtime_tls_attempt=$((runtime_tls_attempt + 1))
+    done
+    [ "$runtime_tls_result" = OK ] \
+        || fail "cannot enable a transient TLS listener: $runtime_tls_result"
+
+    initial_file_serial=$(openssl x509 -in "$TEST_ROOT/server-initial.crt" \
+        -noout -serial)
+    renewed_file_serial=$(openssl x509 -in "$TEST_ROOT/server-renewed.crt" \
+        -noout -serial)
+    [ "$initial_file_serial" != "$renewed_file_serial" ] \
+        || fail "runtime TLS certificates must have distinct serials"
+    [ "$(served_tls_serial "$runtime_tls_port")" = "$initial_file_serial" ] \
+        || fail "transient TLS listener did not serve the initial certificate"
+
+    redis_pid_before=$(cat "$TEST_ROOT/redis.pid")
+    cp "$TEST_ROOT/server-renewed.crt" "$TEST_ROOT/server.crt.staged"
+    mv -f "$TEST_ROOT/server.crt.staged" "$TEST_ROOT/server.crt"
+    [ "$(redis_cli_admin CONFIG SET tls-cert-file \
+        "$TEST_ROOT/server.crt" 2>&1)" = OK ] \
+        || fail "Redis rejected the renewed TLS certificate"
+    [ "$(served_tls_serial "$runtime_tls_port")" = "$renewed_file_serial" ] \
+        || fail "new TLS handshakes did not receive the renewed certificate"
+
+    printf 'not a certificate\n' > "$TEST_ROOT/server.crt.staged"
+    mv -f "$TEST_ROOT/server.crt.staged" "$TEST_ROOT/server.crt"
+    failed_reload_result=$(redis_cli_admin CONFIG SET tls-cert-file \
+        "$TEST_ROOT/server.crt" 2>&1 || true)
+    printf '%s\n' "$failed_reload_result" \
+        | grep -F 'Unable to update TLS configuration' >/dev/null \
+        || fail "Redis did not reject malformed runtime TLS material"
+    [ "$(served_tls_serial "$runtime_tls_port")" = "$renewed_file_serial" ] \
+        || fail "failed TLS reload replaced the active TLS context"
+
+    cp "$TEST_ROOT/server-renewed.crt" "$TEST_ROOT/server.crt.staged"
+    mv -f "$TEST_ROOT/server.crt.staged" "$TEST_ROOT/server.crt"
+    [ "$(redis_cli_admin CONFIG SET tls-cert-file \
+        "$TEST_ROOT/server.crt" 2>&1)" = OK ] \
+        || fail "Redis rejected restoration of valid TLS material"
+    [ "$(cat "$TEST_ROOT/redis.pid")" = "$redis_pid_before" ] \
+        || fail "Redis process ID changed during runtime TLS reload"
+fi
+
+redis_cli_application DEL runtime_app:key >/dev/null \
+    || fail "application cleanup failed"
+
+printf 'Validated Redis 8.x %s/%s template parsing, authentication, ACL boundaries, data policy, and applicable AOF replay/TLS behavior.\n' \
+    "$MODEL" "$DATA_PROFILE"

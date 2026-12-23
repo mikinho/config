@@ -1,0 +1,22 @@
+# caddy/templates/forward-auth.caddy.in
+
+#
+# Author: Michael Welter <me@mikinho.com> - https://github.com/mikinho
+#
+
+		# Only a successful auth response can reach the application handler.
+		# Login/callback exceptions are deployment policy, not wildcard bypasses.
+		forward_auth @@AUTH_UPSTREAM@@ {
+			uri @@AUTH_URI@@
+			copy_headers X-Auth-Request-User X-Auth-Request-Email
+			header_up X-Real-IP {remote_host}
+			transport http {
+				dial_timeout 3s
+				response_header_timeout 10s
+				read_timeout 15s
+				max_response_header 64KB
+				compression off
+			}
+		}
+		@missing_identity not header_regexp X-Auth-Request-User .+
+		respond @missing_identity "Access denied." 403

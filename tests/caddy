@@ -1,0 +1,370 @@
+#!/usr/bin/env python3
+
+#
+# Author: Michael Welter <me@mikinho.com> - https://github.com/mikinho
+#
+
+"""Test render boundaries; optionally exercise real Caddy on local TLS sockets."""
+
+import argparse
+import contextlib
+import http.client
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import socket
+import ssl
+import subprocess
+import tempfile
+import threading
+import time
+import unittest
+
+ROOT = Path(__file__).resolve().parent.parent
+CADDY = None
+
+
+def run(*args, **kwargs):
+    return subprocess.run([str(a) for a in args], text=True, capture_output=True, **kwargs)
+
+
+class Renderer(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="caddy-render-", dir="/private/tmp" if Path("/private/tmp").is_dir() else "/tmp")
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.output = self.root / "candidate"
+
+    def render(self, *args):
+        return run(ROOT / "caddy/render", "--output", self.output, "--site", "portal.example.com", *args)
+
+    def test_deny_is_default_and_private(self):
+        p = self.render()
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.output.stat().st_mode & 0o777, 0o700)
+        for path in self.output.iterdir():
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        text = (self.output / "Caddyfile").read_text()
+        self.assertNotIn("reverse_proxy", text)
+        self.assertNotIn("@@", text)
+        self.assertIn('respond "Access is not configured." 403', text)
+
+    def test_existing_output_is_preserved(self):
+        self.output.mkdir()
+        (self.output / "keep").write_text("unchanged")
+        self.assertNotEqual(self.render().returncode, 0)
+        self.assertEqual((self.output / "keep").read_text(), "unchanged")
+
+    def test_injection_and_unsafe_inputs_are_rejected_without_output(self):
+        for args in [
+            ["--site", "portal.example.com\nrespond hacked"],
+            ["--site", "*.example.com"], ["--site", "127.0.0.1"],
+            ["--mode", "application-auth", "--upstream", "127.0.0.1:8080"],
+            ["--mode", "application-auth", "--application-auth-reviewed", "--upstream", "192.0.2.1:8080"],
+            ["--mode", "application-auth", "--application-auth-reviewed", "--upstream", "127.0.0.1:0"],
+            ["--mode", "forward-auth", "--upstream", "127.0.0.1:8080"],
+            ["--mode", "forward-auth", "--upstream", "127.0.0.1:8080", "--auth-upstream", "127.0.0.1:8080", "--auth-uri", "/verify"],
+            ["--mode", "forward-auth", "--upstream", "127.0.0.1:8080", "--auth-upstream", "127.0.0.1:4180", "--auth-uri", "/{http.request.uri}"],
+            ["--max-body", "0"], ["--max-body", "-1"], ["--max-body", "1GB"],
+            ["--upstream", "127.0.0.1:8080"],
+        ]:
+            with self.subTest(args=args):
+                self.assertNotEqual(self.render(*args).returncode, 0)
+                self.assertFalse(self.output.exists())
+
+    def test_dot_and_symlink_paths_are_rejected(self):
+        for path in (str(self.root / "missing") + "/.", str(self.root / "missing") + "/.."):
+            self.assertNotEqual(run(ROOT / "caddy/render", "--site", "portal.example.com", "--output", path).returncode, 0)
+        self.output.symlink_to(self.root / "absent")
+        self.assertNotEqual(self.render().returncode, 0)
+        self.assertFalse((self.root / "absent").exists())
+
+    def test_application_auth_and_http3_are_explicit(self):
+        p = self.render("--mode", "application-auth", "--application-auth-reviewed", "--upstream", "[::1]:8080", "--http3")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        text = (self.output / "Caddyfile").read_text()
+        self.assertIn("protocols h1 h2 h3", text)
+        self.assertNotIn("header_up -Cookie", text)
+
+    def test_version_gate(self):
+        binary = self.root / "fake-caddy"
+        for version, accepted in (("v2.11.4", False), ("v2.11.7 h1:fixture", True), ("v2.12.0", True), ("v2.12.0-beta.1", False), ("v3.0.0", False), ("(devel)", False)):
+            with self.subTest(version=version):
+                binary.write_text("#!/bin/sh\nprintf '%s\\n' '" + version + "'\n")
+                binary.chmod(0o700)
+                result = run(ROOT / "caddy/check-version", "--binary", binary)
+                self.assertEqual(result.returncode == 0, accepted, result.stderr)
+
+
+class Backend(BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def do_GET(self):
+        self.do_POST()
+
+    def do_POST(self):
+        # The test application consumes the entire body before accepting work.
+        if self.headers.get("Transfer-Encoding", "").lower() == "chunked":
+            body = b""
+            while True:
+                line = self.rfile.readline()
+                if not line:
+                    return
+                size = int(line.strip().split(b";", 1)[0], 16)
+                if size == 0:
+                    self.rfile.readline()
+                    break
+                part = self.rfile.read(size)
+                if len(part) != size or self.rfile.read(2) != b"\r\n":
+                    return
+                body += part
+        else:
+            size = int(self.headers.get("Content-Length", "0"))
+            body = self.rfile.read(size)
+            if len(body) != size:
+                return
+        self.server.hits.append(self.path)
+        data = json.dumps({"headers": dict(self.headers), "body": body.decode()}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("X-Powered-By", "private-backend")
+        self.send_header("Cache-Control", "public, max-age=3600")
+        self.send_header("Strict-Transport-Security", "max-age=0")
+        self.send_header("Set-Cookie", "secret=response_cookie_canary")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+            self.wfile.write(data)
+
+
+class Auth(BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def do_GET(self):
+        path = self.headers.get("X-Forwarded-Uri", "")
+        self.server.requests.append({"path": path, "verify_uri": self.path, "method": self.headers.get("X-Forwarded-Method"), "headers": dict(self.headers)})
+        code = 401 if path.startswith("/deny") else 403 if path.startswith("/forbidden") else 503 if path.startswith("/auth-error") else 204
+        self.send_response(code)
+        if code == 204 and not path.startswith("/missing-identity"):
+            self.send_header("X-Auth-Request-User", "alice")
+            self.send_header("X-Auth-Request-Email", "alice@example.com")
+        self.end_headers()
+
+
+def server(handler):
+    instance = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    instance.hits = []
+    instance.requests = []
+    thread = threading.Thread(target=instance.serve_forever, daemon=True)
+    thread.start()
+    return instance
+
+
+@unittest.skipUnless(CADDY, "use --caddy-bin for real Caddy security tests")
+class Runtime(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        result = run(ROOT / "caddy/check-version", "--binary", CADDY)
+        if result.returncode:
+            raise RuntimeError("runtime tests require a release Caddy >= 2.11.7")
+        cls.temp = tempfile.TemporaryDirectory(prefix="caddy-security-", dir="/private/tmp" if Path("/private/tmp").is_dir() else "/tmp")
+        cls.root = Path(cls.temp.name)
+        cls.backend = server(Backend)
+        cls.auth = server(Auth)
+        cert = run("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", cls.root / "key.pem", "-out", cls.root / "cert.pem", "-days", "1", "-subj", "/CN=portal.example.com")
+        if cert.returncode:
+            raise RuntimeError(cert.stderr)
+        cls.context = ssl.create_default_context(cafile=str(cls.root / "cert.pem"))
+        cls.context.hostname_checks_common_name = True
+        cls.process = None
+        cls.logs = []
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.stop_caddy()
+        cls.auth.shutdown()
+        cls.auth.server_close()
+        cls.backend.shutdown()
+        cls.backend.server_close()
+        cls.temp.cleanup()
+
+    @classmethod
+    def stop_caddy(cls):
+        if cls.process:
+            cls.process.terminate()
+            try:
+                cls.process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                cls.process.kill()
+                cls.process.wait(timeout=5)
+            cls.log_handle.close()
+            cls.process = None
+
+    @classmethod
+    def start_caddy(cls, mode):
+        cls.stop_caddy()
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            cls.port = sock.getsockname()[1]
+        output = cls.root / mode
+        args = [ROOT / "caddy/render", "--output", output, "--site", "portal.example.com", "--mode", mode, "--max-body", "64"]
+        if mode != "deny":
+            args += ["--upstream", "127.0.0.1:" + str(cls.backend.server_port)]
+        if mode == "forward-auth":
+            args += ["--auth-upstream", "127.0.0.1:" + str(cls.auth.server_port), "--auth-uri", "/verify?group=approved"]
+        if mode == "application-auth":
+            args += ["--application-auth-reviewed"]
+        rendered = run(*args)
+        if rendered.returncode:
+            raise RuntimeError(rendered.stderr)
+        formatted = run(CADDY, "fmt", output / "Caddyfile")
+        if formatted.returncode:
+            raise RuntimeError(formatted.stderr)
+        source = (output / "Caddyfile").read_text()
+        source = source.replace("admin unix//run/caddy/admin.sock", "admin unix/" + str(cls.root / "admin.sock") + "\n\tauto_https disable_redirects")
+        source = source.replace("/var/lib/caddy/storage", str(cls.root / "storage"))
+        source = source.replace("portal.example.com {", "https://portal.example.com:" + str(cls.port) + " {\n\tbind 127.0.0.1\n\ttls " + str(cls.root / "cert.pem") + " " + str(cls.root / "key.pem"))
+        (output / "Caddyfile").write_text(source)
+        env = dict(os.environ, XDG_DATA_HOME=str(cls.root / "data"), XDG_CONFIG_HOME=str(cls.root / "config"))
+        validation = run(CADDY, "validate", "--config", output / "Caddyfile", env=env)
+        if validation.returncode:
+            raise RuntimeError(validation.stderr)
+        cls.log_path = cls.root / (mode + ".log")
+        cls.logs.append(cls.log_path)
+        cls.log_handle = cls.log_path.open("w")
+        cls.process = subprocess.Popen([CADDY, "run", "--config", str(output / "Caddyfile")], env=env, stdout=cls.log_handle, stderr=cls.log_handle)
+        for _ in range(100):
+            if cls.process.poll() is not None:
+                raise RuntimeError(cls.log_path.read_text())
+            try:
+                with socket.create_connection(("127.0.0.1", cls.port), timeout=0.1):
+                    return
+            except OSError:
+                time.sleep(0.05)
+        raise RuntimeError("Caddy did not start")
+
+    @classmethod
+    def request(cls, path="/allow", method="GET", body=None, headers=None, host="portal.example.com"):
+        connection = http.client.HTTPSConnection("portal.example.com", cls.port, context=cls.context, timeout=5)
+        connection.sock = cls.context.wrap_socket(socket.create_connection(("127.0.0.1", cls.port), timeout=5), server_hostname="portal.example.com")
+        connection.request(method, path, body=body, headers={"Host": host, **(headers or {})})
+        response = connection.getresponse()
+        result = (response.status, dict(response.getheaders()), response.read())
+        connection.close()
+        return result
+
+    def assert_headers(self, headers):
+        normalized = {k.lower(): v for k, v in headers.items()}
+        self.assertNotIn("server", normalized)
+        self.assertNotIn("x-powered-by", normalized)
+        self.assertEqual(normalized["strict-transport-security"], "max-age=31536000")
+        self.assertEqual(normalized["cache-control"], "no-store")
+        self.assertEqual(normalized["x-content-type-options"], "nosniff")
+
+    def test_01_deny_default(self):
+        self.start_caddy("deny")
+        before = len(self.backend.hits)
+        for method in ("GET", "HEAD", "POST", "OPTIONS"):
+            with self.subTest(method=method):
+                status, headers, _ = self.request(method=method)
+                self.assertEqual(status, 403)
+                self.assert_headers(headers)
+        self.assertEqual(len(self.backend.hits), before)
+
+    def test_02_authentication_boundaries(self):
+        self.start_caddy("forward-auth")
+        for path, code in (("/deny", 401), ("/forbidden", 403), ("/auth-error", 503)):
+            with self.subTest(path=path):
+                before = len(self.backend.hits)
+                status, headers, _ = self.request(path)
+                self.assertEqual(status, code)
+                self.assertEqual(len(self.backend.hits), before)
+                self.assert_headers(headers)
+        status, headers, body = self.request(headers={
+            "X-Auth-Request-User": "mallory", "X-Auth-Request-Groups": "admin",
+            "Remote-User": "mallory", "X_Auth_Request_User": "mallory",
+            "X-Forwarded-For": "198.51.100.9", "Forwarded": "for=198.51.100.9",
+            "X-Real-IP": "198.51.100.9", "Cookie": "secret=cookie_canary",
+            "Authorization": "Bearer auth_canary",
+        })
+        self.assertEqual(status, 200)
+        self.assert_headers(headers)
+        seen = {k.lower(): v for k, v in json.loads(body)["headers"].items()}
+        self.assertEqual(seen["x-auth-request-user"], "alice")
+        self.assertEqual(seen["x-real-ip"], "127.0.0.1")
+        self.assertEqual(seen["x-forwarded-for"], "127.0.0.1")
+        self.assertEqual(seen["x-forwarded-proto"], "https")
+        for key in ("cookie", "authorization", "remote-user", "forwarded", "x-auth-request-groups", "x_auth_request_user"):
+            self.assertNotIn(key, seen)
+        before = len(self.backend.hits)
+        status, _, body = self.request("/missing-identity", headers={"X-Auth-Request-User": "mallory"})
+        self.assertEqual(status, 403)
+        self.assertEqual(len(self.backend.hits), before)
+        self.assertNotIn("mallory", body.decode())
+        self.assertEqual(self.auth.requests[-1]["method"], "GET")
+        self.assertEqual(self.request("/allow?group=admin")[0], 200)
+        self.assertEqual(self.auth.requests[-1]["verify_uri"], "/verify?group=approved")
+
+    def test_03_limits_host_and_privacy(self):
+        payload = "body_canary" + "x" * 53
+        status, _, body = self.request("/allow?token=query_canary", "POST", payload, {"X-Secret": "header_canary", "Cookie": "secret=cookie_canary"})
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["body"], payload)
+        self.assertEqual(self.auth.requests[-1]["method"], "POST")
+        self.assertEqual(self.request("/allow", "POST", "x" * 63)[0], 200)
+        before = len(self.backend.hits)
+        status, headers, _ = self.request("/allow", "POST", "x" * 65)
+        self.assertEqual(status, 413)
+        self.assert_headers(headers)
+        self.assertEqual(len(self.backend.hits), before)
+        for size, expected in ((64, 200), (65, 413)):
+            with self.subTest(chunked_size=size):
+                status, _, _ = self.request("/allow", "POST", iter([b"x" * size]))
+                self.assertEqual(status, expected)
+        self.assertEqual(self.request(headers={"X-Large": "x" * 50000})[0], 431)
+        before = len(self.backend.hits)
+        self.assertEqual(self.request(host="other.example.com")[0], 421)
+        self.assertEqual(len(self.backend.hits), before)
+        self.assertEqual(self.request("/private_path_canary?token=query_canary")[0], 200)
+        # Trigger a runtime HTTP error and confirm it has the same exclusions.
+        self.auth.shutdown()
+        self.auth.server_close()
+        before = len(self.backend.hits)
+        status, headers, _ = self.request("/outage?token=query_canary", headers={"X-Secret": "header_canary"})
+        self.assertEqual(status, 502)
+        self.assert_headers(headers)
+        self.assertEqual(len(self.backend.hits), before)
+        self.stop_caddy()
+        logs = self.log_path.read_text()
+        for canary in ("query_canary", "header_canary", "cookie_canary", "auth_canary", "private_path_canary", "response_cookie_canary", "body_canary"):
+            self.assertNotIn(canary, logs)
+        records = [json.loads(line) for line in logs.splitlines() if line.startswith("{")]
+        access = [r for r in records if r.get("logger") == "http.log.access.baseline"]
+        self.assertTrue(access)
+        self.assertTrue(any(r.get("status") == 502 for r in access))
+        for record in access:
+            self.assertNotIn("headers", record["request"])
+            self.assertNotIn("uri", record["request"])
+            self.assertEqual(record["request"]["remote_ip"], "127.0.0.1")
+
+    def test_04_application_owned_auth(self):
+        self.start_caddy("application-auth")
+        status, _, body = self.request(headers={"Cookie": "app=session", "Authorization": "Bearer app-token", "X-Auth-Request-User": "mallory"})
+        self.assertEqual(status, 200)
+        seen = {k.lower(): v for k, v in json.loads(body)["headers"].items()}
+        self.assertEqual(seen["cookie"], "app=session")
+        self.assertEqual(seen["authorization"], "Bearer app-token")
+        self.assertNotIn("x-auth-request-user", seen)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--caddy-bin", type=Path)
+    options = parser.parse_args()
+    if options.caddy_bin:
+        CADDY = str(options.caddy_bin.resolve())
+        Runtime.__unittest_skip__ = False
+    unittest.main(argv=[__file__], verbosity=2)
