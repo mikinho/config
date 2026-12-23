@@ -14,11 +14,11 @@ set -f
 PROGRAM_NAME=${0##*/}
 SCRIPT_DIRECTORY=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 REPOSITORY_ROOT=$(CDPATH='' cd -- "$SCRIPT_DIRECTORY/.." && pwd)
-PACKAGE_MANIFEST=$REPOSITORY_ROOT/redis/packages-8.2.9.manifest
+PACKAGE_MANIFEST=$REPOSITORY_ROOT/redis/packages-8.2.13.manifest
 RUNTIME_TEST=$SCRIPT_DIRECTORY/redis-runtime
-REDIS_KEY_URL=https://packages.redis.io/gpg
-REDIS_KEY_FINGERPRINT=54318FA4052D1E61A6B6F7BB5F4349D6BF53AA0C
-REDIS_KEY_ID=5F4349D6BF53AA0C
+REDIS_KEY_URL=https://packages.redis.io/keys/rpm
+REDIS_KEY_FINGERPRINT=5DAA5A7FCE7450B903D32E3729433865E9392AB4
+REDIS_KEY_ID=29433865E9392AB4
 REDIS_REPOSITORY_BASE_URL=https://packages.redis.io/rpm/rockylinux9
 REPOSITORY_PATH=/etc/yum.repos.d/config-redis-ci.repo
 MODE=run
@@ -67,8 +67,8 @@ IFS='|' read -r package_name package_nevra package_filename package_sha256 <<EOF
 $manifest_record
 EOF
 if [ "$package_name" != redis ] \
-    || [ "$package_nevra" != 8.2.9-1.x86_64 ] \
-    || [ "$package_filename" != redis-8.2.9-1.x86_64.rpm ] \
+    || [ "$package_nevra" != 8.2.13-1.x86_64 ] \
+    || [ "$package_filename" != redis-8.2.13-1.x86_64.rpm ] \
     || ! printf '%s\n' "$package_sha256" | grep -Eq '^[0-9a-f]{64}$'
 then
     fail "Redis package manifest does not identify the reviewed RPM"
@@ -148,11 +148,11 @@ dnf install --assumeyes "$package_path"
 installed_nevra=$(rpm -q --qf '%{VERSION}-%{RELEASE}.%{ARCH}\n' redis)
 [ "$installed_nevra" = "$package_nevra" ] \
     || fail "installed Redis NEVRA differs from the reviewed package"
-redis-server --version 2>/dev/null | grep -Eq 'v=8\.2\.9([[:space:]]|$)' \
-    || fail "installed Redis binary is not 8.2.9"
+redis-server --version 2>/dev/null | grep -Eq 'v=8\.2\.13([[:space:]]|$)' \
+    || fail "installed Redis binary is not 8.2.13"
 for runtime_model in local network; do
     for runtime_data_profile in cache durable; do
         "$RUNTIME_TEST" --model "$runtime_model" --data-profile "$runtime_data_profile"
     done
 done
-printf 'Validated the current official Redis 8.2.9 RPM and all four configurations on supported EL9.\n'
+printf 'Validated the current official Redis 8.2.13 RPM and all four configurations on supported EL9.\n'

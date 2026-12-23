@@ -641,7 +641,7 @@ def build_pdf(blocks: Sequence[MarkdownBlock], output_path: Path) -> None:
                 ),
                 Spacer(1, 0.62 * inch),
                 Paragraph(
-                    f"Version {DOCUMENT_VERSION}<br/>{DOCUMENT_DATE}<br/>Redis Open Source 8.2.9 extended release<br/>Rocky Linux 9 and CentOS Stream 9 x86-64",
+                    f"Version {DOCUMENT_VERSION}<br/>{DOCUMENT_DATE}<br/>Redis Open Source 8.2.13 extended release<br/>Rocky Linux 9 and CentOS Stream 9 x86-64",
                     ParagraphStyle(
                         "CoverMeta",
                         parent=styles["Normal"],

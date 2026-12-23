@@ -30,7 +30,7 @@ Usage: $PROGRAM_NAME --check
 --check validates fixture sources without changing the host. Execution requires
 GITHUB_ACTIONS=true, root, Linux with systemd as PID 1, /usr/sbin/nginx, and an
 existing nginx user/group. It creates and cleans up one uniquely named service,
-its managed directories, and a private fixture tree under /run. No production
+its managed directories, and a fixture tree under /usr/local/lib. No production
 unit is changed. This gate proves Linux/systemd behavior, not EL9 SELinux policy.
 EOF
 }
@@ -184,7 +184,9 @@ done
 id nginx >/dev/null 2>&1 || fail 'nginx user is required'
 getent group nginx >/dev/null || fail 'nginx group is required'
 
-TEST_DIRECTORY=$(mktemp -d /run/config-nginx-systemd.XXXXXX)
+# The checker must execute under the real unit sandbox. Some hosted images
+# prohibit execution from /run, which is still used for the PID and socket.
+TEST_DIRECTORY=$(mktemp -d /usr/local/lib/config-nginx-systemd.XXXXXX)
 trap cleanup EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT

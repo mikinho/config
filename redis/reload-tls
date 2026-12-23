@@ -155,8 +155,8 @@ do
     command -v "$required_command" >/dev/null 2>&1 \
         || fail "required command not found: $required_command"
 done
-redis-server --version 2>/dev/null | grep -Eq 'v=8\.2\.9([[:space:]]|$)' \
-    || fail "exact Redis 8.2.9 is required"
+redis-server --version 2>/dev/null | grep -Eq 'v=8\.2\.13([[:space:]]|$)' \
+    || fail "exact Redis 8.2.13 is required"
 systemctl is-active --quiet redis.service \
     || fail "redis.service must be active before TLS reload"
 [ -f "$CONFIGURATION_PATH" ] && [ ! -L "$CONFIGURATION_PATH" ] \

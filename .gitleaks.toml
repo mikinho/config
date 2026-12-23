@@ -13,14 +13,18 @@ useDefault = true
 [[rules]]
 id = "generic-api-key"
 
-# Verified against https://packages.redis.io/gpg on 2026-09-07.
-# Upstream: https://redis.io/docs/latest/operate/oss_and_stack/install/install-stack/apt/
+# Verified against https://packages.redis.io/keys/rpm on 2026-12-23.
+# Upstream: https://redis.io/docs/latest/operate/oss_and_stack/install/install-stack/rpm/
+# The revoked fingerprint is retained only for scanning historical commits.
 [[rules.allowlists]]
 description = "Redis public repository signing-key fingerprint"
 condition = "AND"
 regexTarget = "match"
 paths = ['''^(redis/install|tests/redis-package-el9)$''']
-regexes = ['''^REDIS_KEY_FINGERPRINT=54318FA4052D1E61A6B6F7BB5F4349D6BF53AA0C$''']
+regexes = [
+  '''^REDIS_KEY_FINGERPRINT=5DAA5A7FCE7450B903D32E3729433865E9392AB4$''',
+  '''^REDIS_KEY_FINGERPRINT=54318FA4052D1E61A6B6F7BB5F4349D6BF53AA0C$''',
+]
 
 # Verified against https://pgp.mongodb.com/server-8.0.asc on 2026-09-07.
 # Upstream: https://www.mongodb.com/docs/v8.0/tutorial/install-mongodb-enterprise-on-ubuntu/
