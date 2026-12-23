@@ -27,11 +27,18 @@ The supported x86-64 platforms are:
   RPM target. CentOS Stream 9 reaches end of life 2027-05-31, so deployments
   need an accepted migration or replacement plan before that date.
 
-Both platforms pin Redis Open Source `8.2.9-1.x86_64` from the official Redis
+Both platforms pin Redis Open Source `8.2.13-1.x86_64` from the official Redis
 Rocky Linux 9 repository, including the full OpenPGP fingerprint and exact RPM
 SHA-256 digest. Redis 8.2 is an Extended release supported through 2030-09-01.
 Remain on the latest reviewed 8.2 patch; do not move to a shorter-lived feature
 series merely because it has a higher version number.
+
+Redis [revoked its previous repository key](https://redis.io/docs/latest/operate/oss_and_stack/install/install-stack/rpm/)
+and re-signed the RPMs on December 16, 2026. The installer checks the dedicated
+RPM key at `https://packages.redis.io/keys/rpm` against fingerprint
+`5DAA5A7FCE7450B903D32E3729433865E9392AB4`. Importing this key does not
+remove the revoked key from existing hosts. Review existing trust stores and
+installed packages separately before a rollout.
 
 For an existing CentOS Stream 9 host, an in-place Redis upgrade and an OS
 migration are separate changes. The compatibility profile permits the Redis

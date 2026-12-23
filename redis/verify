@@ -23,7 +23,7 @@ LOCAL_DURABLE_TEMPLATE=$POLICY_DIRECTORY/templates/redis-local-durable.conf.in
 NETWORK_CACHE_TEMPLATE=$POLICY_DIRECTORY/templates/redis-network-cache.conf.in
 NETWORK_DURABLE_TEMPLATE=$POLICY_DIRECTORY/templates/redis-network-durable.conf.in
 SYSTEMD_TEMPLATE=$POLICY_DIRECTORY/templates/redis.service.conf.in
-PACKAGE_MANIFEST=$POLICY_DIRECTORY/packages-8.2.9.manifest
+PACKAGE_MANIFEST=$POLICY_DIRECTORY/packages-8.2.13.manifest
 
 CONFIGURATION_PATH=/etc/redis/redis.conf
 ACL_PATH=/etc/redis/users.acl
@@ -137,8 +137,8 @@ if [ "$MODE" = check ]; then
     done
     grep -F '@IP_ADDRESS_ALLOW@' "$SYSTEMD_TEMPLATE" >/dev/null \
         || fail "systemd template is missing its address-policy placeholder"
-    awk -F'|' 'NF == 4 && $1 == "redis" && $2 == "8.2.9-1.x86_64" \
-        && $3 == "redis-8.2.9-1.x86_64.rpm" \
+    awk -F'|' 'NF == 4 && $1 == "redis" && $2 == "8.2.13-1.x86_64" \
+        && $3 == "redis-8.2.13-1.x86_64.rpm" \
         && $4 ~ /^[0-9a-f]{64}$/ { valid += 1 } \
         END { exit valid == 1 ? 0 : 1 }' "$PACKAGE_MANIFEST" \
         || fail "Redis package manifest is invalid"
@@ -195,13 +195,13 @@ for required_command in awk cmp getenforce getent grep openssl ps redis-cli redi
         || fail "required verification command not found: $required_command"
 done
 [ "$(getenforce)" = Enforcing ] || fail "SELinux must be Enforcing"
-redis-server --version 2>/dev/null | grep -Eq 'v=8\.2\.9([[:space:]]|$)' \
-    || fail "exact Redis 8.2.9 is required"
+redis-server --version 2>/dev/null | grep -Eq 'v=8\.2\.13([[:space:]]|$)' \
+    || fail "exact Redis 8.2.13 is required"
 installed_nevra=$(rpm -q --qf '%{VERSION}-%{RELEASE}.%{ARCH}\n' redis 2>/dev/null || true)
-[ "$installed_nevra" = 8.2.9-1.x86_64 ] \
-    || fail "redis must be installed as 8.2.9-1.x86_64"
+[ "$installed_nevra" = 8.2.13-1.x86_64 ] \
+    || fail "redis must be installed as 8.2.13-1.x86_64"
 installed_signature=$(rpm -q --qf '%{RSAHEADER:pgpsig}\n' redis 2>/dev/null || true)
-printf '%s\n' "$installed_signature" | grep -qi 'Key ID 5F4349D6BF53AA0C' \
+printf '%s\n' "$installed_signature" | grep -qi 'Key ID 29433865E9392AB4' \
     || fail "installed Redis RSA header does not identify the pinned signing key"
 systemctl is-enabled --quiet redis.service \
     || fail "redis.service must be enabled"

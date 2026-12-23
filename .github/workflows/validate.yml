@@ -203,7 +203,7 @@ jobs:
             '
 
   redis-package:
-    name: Redis 8.2.9 package and profiles on ${{ matrix.platform.name }}
+    name: Redis 8.2.13 package and profiles on ${{ matrix.platform.name }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     strategy:

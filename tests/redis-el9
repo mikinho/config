@@ -85,7 +85,7 @@ for required_command in grep rpm systemd-run timeout; do
 done
 
 installed_signature=$(rpm -q --qf '%{RSAHEADER:pgpsig}\n' redis 2>/dev/null || true)
-printf '%s\n' "$installed_signature" | grep -qi 'Key ID 5F4349D6BF53AA0C' \
+printf '%s\n' "$installed_signature" | grep -qi 'Key ID 29433865E9392AB4' \
     || fail "installed Redis RSA header does not identify the reviewed key"
 
 TEST_OUTPUT=$(mktemp "${TMPDIR:-/tmp}/config-redis-el9.XXXXXX")
